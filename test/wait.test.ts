@@ -43,7 +43,12 @@ test("wait returns once the MCP finishes the deployment and summarises it", asyn
     });
     assert.equal(r.code, EXIT.done);
     assert.equal(r.results[0].status, "started");
-    assert.match(summary(r), /: started\. .*Services: web running https:\/\//);
+    const output = summary(r);
+    assert.match(output, /Application ID: [a-z0-9]+\./);
+    assert.match(
+      output,
+      /Services: web \(service_id: service1001\) running https:\/\//,
+    );
     assert.deepEqual(await active(f.store), []);
   } finally {
     await mcp.close();

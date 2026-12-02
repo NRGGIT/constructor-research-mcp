@@ -112,11 +112,12 @@ export function summary({ results, running }: WaitResult) {
   const lines = results.map((r) => {
     const services = (r.services ?? [])
       .map((s: any) =>
-        `${s.name} ${s.status ?? ""}${s.public_url ? ` ${s.public_url}` : ""}`.trim(),
+        `${s.name}${s.id ? ` (service_id: ${s.id})` : ""} ${s.status ?? ""}${s.public_url ? ` ${s.public_url}` : ""}`.trim(),
       )
       .join(", ");
     return [
       `Deployment ${r.deployment_id}: ${r.status}.`,
+      r.application_id && `Application ID: ${r.application_id}.`,
       r.message,
       services && `Services: ${services}.`,
       r.next_action && `Next: ${r.next_action}`,

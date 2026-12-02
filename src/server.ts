@@ -380,7 +380,10 @@ async function main() {
                   result.text ??
                   (result.status
                     ? `${result.status}${result.deployment_id ? ` (${result.deployment_id})` : ""}${result.message ? `: ${result.message}` : ""}${result.execution === "background" && result.next_action ? `\n${result.next_action}` : ""}`
-                    : `Discovery result: ${result.total !== undefined ? result.total + " images" : Object.keys(result).join(", ")}. See structuredContent for details.`),
+                    : name === "get_deployment" &&
+                        Array.isArray(result.applications)
+                      ? `Project ${result.project_id}. Applications: ${result.applications.length ? result.applications.map((a: any) => `${a.name} (application_id: ${a.id}); services: ${(a.services ?? []).map((s: any) => `${s.name} (service_id: ${s.id})${s.public_url ? ` ${s.public_url}` : ""}`).join(", ") || "none"}`).join("; ") : "none"}.`
+                      : `Discovery result: ${result.total !== undefined ? result.total + " images" : Object.keys(result).join(", ")}. See structuredContent for details.`),
               },
             ],
             // A preformatted text (build logs) is not repeated in structuredContent.
