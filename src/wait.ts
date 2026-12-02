@@ -19,6 +19,7 @@ import { DeploymentEngine, terminal } from "./deployment.js";
 import { DeploymentRuntime, paused } from "./runtime.js";
 import { FileManager } from "./files.js";
 import { LogFollower } from "./logs.js";
+import { deployment } from "./text.js";
 
 const ok = new Set(["started", "stopped", "built"]);
 const ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
@@ -107,24 +108,12 @@ export async function waitFor(
   };
 }
 
-/** One line per deployment, for an agent to read. */
+/**
+ * What the waiter prints: the same text get_deployment returns for each deployment (text.ts),
+ * so both say the same thing.
+ */
 export function summary({ results, running }: WaitResult) {
-  const lines = results.map((r) => {
-    const services = (r.services ?? [])
-      .map((s: any) =>
-        `${s.name}${s.id ? ` (service_id: ${s.id})` : ""} ${s.status ?? ""}${s.public_url ? ` ${s.public_url}` : ""}`.trim(),
-      )
-      .join(", ");
-    return [
-      `Deployment ${r.deployment_id}: ${r.status}.`,
-      r.application_id && `Application ID: ${r.application_id}.`,
-      r.message,
-      services && `Services: ${services}.`,
-      r.next_action && `Next: ${r.next_action}`,
-    ]
-      .filter(Boolean)
-      .join(" ");
-  });
+  const lines = results.map((r) => deployment(r) + "\n");
   for (const id of running)
     lines.push(
       `Deployment ${id}: still in progress. Run the wait command again to keep waiting.`,

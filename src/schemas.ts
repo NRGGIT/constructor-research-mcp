@@ -243,10 +243,8 @@ export const deployInput = z
 export const updateInput = z
   .strictObject({ ...deploymentShape, application_id: id.optional() })
   .refine(
-    (x) =>
-      !!x.deployment_id ||
-      ((!!x.project_id || !!x.desk_url) && !!x.application_id && !!x.services),
-    "Updates require desk_url or project_id, plus application_id and services, or deployment_id to resume.",
+    (x) => !!x.deployment_id || (!!x.application_id && !!x.services),
+    "update_app needs application_id and services (or deployment_id to resume). Get the IDs with get_deployment: with no arguments it lists every application with its project_id, application_id and service IDs. Pass project_id or desk_url too; without them the MCP looks the project up from application_id.",
   );
 export const lifecycleInput = z.strictObject({
   project_id: id,

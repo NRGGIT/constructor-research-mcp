@@ -42,7 +42,9 @@ lock file in it. That is the whole coordination model.
 | `deployment.ts`           | `DeploymentEngine`: the deployment logic itself — one `advance` step at a time.                                                                        |
 | `store.ts`                | `StateStore`: saved operations (one JSON file each), heartbeats, the cross-process lock.                                                               |
 | `files.ts`                | `FileManager`: the desk disk over WebDAV — list, upload (sync), move, delete — and Dockerfile checks (lint, preflight).                                |
-| `logs.ts`                 | `LogFollower`: follows live build and service logs and keeps the last lines on disk.                                                                   |
+| `logs.ts`                 | `LogFollower`: follows live build and service logs and keeps the last lines on disk, masked (`redact`).                                                |
+| `diagnose.ts`             | Reads kept log lines: error excerpts (`diagnostics`), failure cause (`classify`: compile, transient, unknown), build steps with durations, `redact`.   |
+| `text.ts`                 | `render`: the text content of every tool result and of the wait command, for clients that show the agent only text.                                    |
 | `wait.ts`                 | The wait CLI and the client hooks that wake an agent when a deployment ends.                                                                           |
 | `agents.ts`, `install.ts` | Finds coding agents on the machine and writes the MCP entry into each one's settings.                                                                  |
 
@@ -159,7 +161,27 @@ Builds (`build_image`) and `start_app` / `stop_app` have their own shorter seque
 | Final                                 | `started`, `stopped`, `built`, `failed`, `confirm_required`, `needs_reconciliation`, `superseded` |
 
 A failed operation carries `failure`: the `stage` and `service` that failed, the Dockerfile,
-and `log_tail` (the last log lines) when the MCP captured them.
+`log_tail` (the last log lines) and `diagnostics` (error blocks from the whole kept log) when
+the MCP captured them, `log_coverage`, and for builds `cause` and `cause_reason`.
+
+A confirmed build error (`buildError`, seen twice for the same image) first waits up to
+`LogFollower.settleMs` for the build log to end (`settle`), then classifies it
+(`diagnose.classify`). `compile` fails at once: an identical rebuild would fail the same way.
+`transient` and `unknown` get the one rebuild under a new name, as before. Each attempt is
+recorded in `op.attempts` (`build_attempts` in results) with its cause and what followed.
+
+`view` adds what an agent needs to judge the outcome: `elapsed_seconds` from the operation's
+`created_at`, per build the image name, log coverage and step durations (`buildViews`), and per
+service `attempted_image_id` / `runs_attempted_image`, because a running service after a failed
+build still runs the old image.
+
+Every result is rendered to text by `text.ts` (`render`); the wait command prints the same
+`deployment()` text, so the waiter and `get_deployment` say the same thing. The text is bounded
+(`MAX_TEXT`) and never contains environment-variable values.
+
+`update_app` without `project_id` or `desk_url` asks `engine.locateApplication`: earlier
+operations on this machine first, then every project with deployment on; the project is used
+only when exactly one has the application, never by name.
 
 ## Deleting (`deployment.ts: deleteResources`)
 
@@ -203,7 +225,8 @@ So the MCP keeps them:
 - It keeps the last **2000 lines** of each in `<state dir>/logs/<build|service>-<id>.json`,
   saved every few seconds. Other MCP processes, the wait command and a restarted agent read
   the same files.
-- Reconnects skip lines already kept (by timestamp). A new container is detected in the
+- Reconnects skip lines already kept (by timestamp, counting lines that share the last
+  stamp); on a live stream lines with equal stamps are all new. A new container is detected in the
   stream and marked `--- new container (restart N) ---`, with the old container's last lines
   above it.
 - `watched` records when the MCP followed each log. A container that started and stopped
@@ -218,7 +241,7 @@ So the MCP keeps them:
 An agent that ends its turn is not told when a build finishes. Two mechanisms cover it:
 
 - **The wait command** blocks until the given (or all recent) deployments end and prints
-  one line each. Exit codes: `0` done, `2` needs the user, `3` still running at the time
+  the same text `get_deployment` gives for each (`text.ts`). Exit codes: `0` done, `2` needs the user, `3` still running at the time
   limit, `4` nothing in progress. The tool results name this command in `next_action`.
 - **Hooks** (added by `install`, or `constructor-research-wait --install codex|claude-code`):
   - Claude Code: a `PostToolUse` hook with `asyncRewake` waits for the deployment named in

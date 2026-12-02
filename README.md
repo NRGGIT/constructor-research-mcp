@@ -1,5 +1,7 @@
 # Constructor Research MCP
 
+> **0.6.7:** every result's text carries what an agent acts on, for clients that show only text (OpenCode): project, application and service IDs, statuses, volumes and public URLs; per build its status, elapsed time, log coverage and step durations; on failure every error found in the whole kept build log, its cause (compile, transient, unknown), and whether each service runs the image this deployment built. A compile error is no longer rebuilt automatically. `update_app` without `project_id` finds the project from `application_id` when exactly one project has it. Lines written together with one timestamp are no longer dropped from kept logs, and secrets are masked in them. Includes 0.6.6 (IDs in the discovery and waiter text), which was not published.
+>
 > **0.6.5:** inside a Constructor desk, the MCP uses the access key the desk provides (`RESEARCH_ACCESS_KEY`), so the user needs no key of their own (once Research sets it); the Codex entry passes the desk's variables on to the MCP.
 >
 > **0.6.4:** with no project or desk named (and not inside a desk), `deploy_app` creates a new project from a short `project_name` and deploys there.
@@ -277,8 +279,15 @@ All required builds must succeed before existing services are changed. The MCP s
 Learned from live runs (28 Oct 2026):
 
 - **Upload settle.** A build started right after its Dockerfile was uploaded failed every time; with a pause it built first time. After any upload to a disk, builds on that disk wait until 30 s have passed (status `preparing`, message says so). `CONSTRUCTOR_UPLOAD_SETTLE_SECONDS` changes it; 0 disables.
-- **Confirmed failure, one automatic rebuild.** The platform briefly reports `error` and then `in_progress` again, so an error counts only when seen twice for the same image. The first confirmed failure is rebuilt once under a new image name, after re-uploading `local_path` sources and re-checking the Dockerfile on the disk. `build_retried` names the image that failed.
-- **Actionable failure.** A build that fails again returns `failure.image_name`, `first_image_name`, `desk_link`, and a message saying how to see the log: Constructor does not keep build logs, so rebuild that Dockerfile from the UI and watch it live.
+- **Confirmed failure, at most one automatic rebuild.** The platform briefly reports `error` and then `in_progress` again, so an error counts only when seen twice for the same image. The MCP then waits (up to 5 s) for the build log to end and classifies the failure from the whole kept log (`build_attempts`, with `cause` and `reason`):
+  - `compile`: compiler errors (`error[E…]` from rustc, `error TS…`, `file.go:3: error`, …). Not rebuilt: the same sources fail the same way. Fix them and repeat the call with `deployment_id` and that service's build.
+  - `transient`: pulling, registry, network or builder trouble, or files that had not reached the builder (`COPY failed`). Rebuilt once under a new image name, after re-uploading `local_path` sources and re-checking the Dockerfile on the disk.
+  - `unknown`: no log, or nothing the MCP recognises. Rebuilt once, and the result says the cause is uncertain.
+
+  `build_retried` names the image that was rebuilt.
+
+- **Actionable failure.** A failed build returns `failure.image_id`, `image_name`, `desk_link`, `cause` and `cause_reason`, `diagnostics` (every error block found in the whole kept log with its location lines, bounded to about 4000 characters, first and last errors kept when some are left out, counted in `diagnostics_found`/`diagnostics_omitted`), `log_tail` (the last 20 lines), `log_coverage` (`complete`: the MCP followed the build to its end; `partial`; `live`; `none`) and `logs_hint` (`get_logs` with the image ID). With no log captured, the message says how to see it: Constructor does not keep build logs, so rebuild that Dockerfile from the UI and watch it live.
+- **What runs now.** A deployment's services show the image each one runs and the image this deployment attempted (`attempted_image_id`, `runs_attempted_image`): after a failed build the old version keeps running, and the text says so instead of calling the app updated.
 - **Readiness check.** After start, the MCP requests each public URL until it answers (any HTTP status below 500) or 60 s pass (status `verifying`). `readiness` is then `http_ok`, `not_responding` (with `readiness_checks` and a hint; services of the deployment that printed nothing since starting are named, with an ordered checklist: entrypoint not executable, wrong entrypoint path, nginx IPv6 listen, wrong listen address or port), or `no_public_url`. `CONSTRUCTOR_READINESS_SECONDS` changes the window; 0 disables.
 
 ## State and recovery
@@ -291,6 +300,16 @@ Terminal states: `built`, `started`, `stopped`, `failed`, `needs_reconciliation`
 
 For `needs_reconciliation`, inspect the possible remote mutation before submitting a new operation. The server never blindly repeats an uncertain create. A `.lock` left by a process that no longer exists (a server killed or restarted mid-step) is removed automatically on the next operation; a lock held by a live process returns `busy`. Checkpoints remain available. No rollback or resource deletion is automated.
 
+## What an agent reads (text results)
+
+Some clients pass the agent only the text of a tool result, never `structuredContent` (OpenCode does). So the text carries everything needed to act; `structuredContent` is unchanged and has the full data.
+
+- `get_deployment` with no arguments: every project with deployment on, each application with `application_id`, each service with `service_id`, status, `image_id`, volumes and public URL, and how to call `update_app`. With `project_id` or `desk_url`: the same for one project, plus desks and images.
+- Deployments (`deploy_app`, `update_app`, `build_image`, `start_app`, `stop_app`, `get_deployment` with `deployment_id`, the wait command): status and elapsed time (`running for` or `took`), project and application IDs, each service with its ID, status, the image it runs (and whether that is the image this deployment attempted), volumes, public URL and readiness answer; each build with image ID, status, log coverage and the build steps with their durations; earlier failed attempts with cause and what the MCP did; the failure with its errors; the next step.
+- A value Constructor did not return reads `unavailable`. Long lists are cut with a count; a text is at most 12,000 characters.
+
+What Constructor does not report, and the MCP therefore cannot show: build start and end times (elapsed time is counted from the request; build age from the image's `created_at`), build stages (image pull, compile, push, rollout; the step durations come from the timestamps of the kept log lines and include pulling a step's base image), build attempt IDs separate from image IDs, and when a service changed image. A build log the MCP did not follow while the build ran is gone (Constructor answers "not found" after the build).
+
 ## Logs
 
 Constructor serves logs only live, as a stream: a build log while the build runs, a service log for the service's current container. Each connection replays the log from the start, then streams. Nothing is kept afterwards: a finished build has no log, and a restarted container starts with an empty one, so a crash-looping service shows no log at all. The MCP therefore follows every build and service it starts and keeps the last 2000 lines of each in `logs/` in the state directory, where other MCP processes, the wait command and a restarted agent read them too. Files untouched for 14 days are deleted, and the oldest go first when all of them pass 100 MB.
@@ -300,12 +319,14 @@ Constructor serves logs only live, as a stream: a build log while the build runs
 - Restarts: Constructor reports no restart count, so the MCP detects them in the stream. When a new container starts (the platform's "Container is waiting to start" line after the container's own lines, or a reconnect that begins with newer lines than were kept), it inserts `--- new container (restart N) ---` and keeps the old container's last lines above it, which usually show why it stopped. `get_logs` and the services in `get_deployment` report `restarts_seen` and `restarted_at`.
 - `get_deployment` services also carry `status_changes`: the native statuses this MCP process saw, with times, once a service has had more than one.
 - Lines that are only a timestamp are dropped, and identical consecutive lines are collapsed into one with a count (`(×5)`).
-- A failed build or start puts the last 20 lines into `failure.log_tail`.
+- A failed build or start puts the last 20 lines into `failure.log_tail` and the errors from the whole kept log into `failure.diagnostics`.
+- Kept lines are masked: access keys (`rk-…`), bearer tokens, passwords in URLs and `NAME=value` pairs whose name says token, secret, password or key.
+- Several lines written at once can carry the same timestamp; all of them are kept, and a reconnect skips exactly the ones already kept.
 - `get_logs` takes `image_id`, `service_id` or `deployment_id` (all its builds and services) and `lines` (10–500, default 20). It also reads builds and services this MCP did not start, but only while they run.
 
 ## Waiting for long builds
 
-Builds can run for many minutes. The MCP keeps executing in the background, but an agent that has ended its turn is not told when they finish. `dist/wait.js` (bin `constructor-research-wait`) blocks until the given deployments, or all in-progress ones when no ID is given, finish, and prints one line each: status, message, services with public URLs, next step. Exit codes: `0` finished, `2` needs the user (failed, key, upload, volume confirmation), `3` still running at `--max-minutes` (default 60), `4` nothing in progress.
+Builds can run for many minutes. The MCP keeps executing in the background, but an agent that has ended its turn is not told when they finish. `dist/wait.js` (bin `constructor-research-wait`) blocks until the given deployments, or all in-progress ones when no ID is given, finish, and prints for each the same text `get_deployment` returns: status and elapsed time, services with IDs and public URLs, builds, failure with errors, next step. Exit codes: `0` finished, `2` needs the user (failed, key, upload, volume confirmation), `3` still running at `--max-minutes` (default 60), `4` nothing in progress. Do not pipe it into `tail` or `head`: a pipeline returns the last command's exit code, so a failure reads as success. If you must, run `set -o pipefail` first.
 
 ```sh
 npx -y -p constructor-research-mcp@latest constructor-research-wait <deployment_id>

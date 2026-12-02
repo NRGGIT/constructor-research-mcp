@@ -39,6 +39,8 @@ export interface Operation {
   errorSeen?: Record<string, string>;
   /** Name of the failed image per build that was already rebuilt once. */
   retried?: Record<string, string>;
+  /** Every build this operation started per service, with what its log said when it failed. */
+  attempts?: Record<string, BuildAttempt[]>;
   /** Public-URL checks after start. */
   readiness?: {
     since: number;
@@ -59,7 +61,30 @@ export interface Operation {
     desk_link?: string;
     /** Last build log lines, when the MCP followed the build. */
     log_tail?: string[];
+    /** Error excerpts from the whole kept log (diagnose.ts), bounded and with secrets masked. */
+    diagnostics?: string[];
+    /** Error blocks found in the log, and how many the excerpt leaves out. */
+    diagnostics_found?: number;
+    diagnostics_omitted?: number;
+    /** What the kept log covers: complete (followed to the end), partial, live or none. */
+    log_coverage?: "complete" | "partial" | "live" | "none";
+    log_lines_kept?: number;
+    /** compile / transient / unknown, and why (diagnose.ts classify). */
+    cause?: string;
+    cause_reason?: string;
+    /** How to read the whole kept log. */
+    logs_hint?: string;
   };
+}
+/** One build of a service within an operation. */
+export interface BuildAttempt {
+  image_id: string;
+  image_name?: string;
+  result: "error";
+  cause: string;
+  reason: string;
+  /** What the MCP did next: rebuilt once, or not, and why. */
+  next?: string;
 }
 export class StateStore {
   constructor(readonly config: Config) {}

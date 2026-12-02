@@ -4,6 +4,7 @@ import { PlatformApi, ToolError, segment as e } from "./api.js";
 import { StateStore, type Operation } from "./store.js";
 import type { FileManager } from "./files.js";
 import type { LogFollower } from "./logs.js";
+import { classify, diagnostics, steps } from "./diagnose.js";
 import {
   deployInput,
   updateInput,
@@ -281,7 +282,32 @@ export class DeploymentEngine {
       op.errorSeen[key] = image.id;
       return "wait";
     }
-    if (op.retried[key]) return "fail";
+    // Confirmed: read what the build printed to its end before deciding anything.
+    const log = await this.logs?.settle(image.id, "build");
+    const cause = classify(log?.lines ?? []);
+    op.attempts ??= {};
+    const attempts = (op.attempts[key] ??= []);
+    let attempt = attempts.find((a) => a.image_id === image.id);
+    if (!attempt) {
+      attempt = {
+        image_id: image.id,
+        image_name: image.name,
+        result: "error",
+        cause: cause.kind,
+        reason: cause.reason,
+      };
+      attempts.push(attempt);
+    }
+    if (op.retried[key]) {
+      attempt.next = "not rebuilt again: one automatic rebuild per service";
+      return "fail";
+    }
+    // The same sources fail the same way: a second identical build only costs minutes.
+    if (cause.kind === "compile") {
+      attempt.next =
+        "not rebuilt automatically: the sources do not compile, and an identical rebuild fails the same way";
+      return "fail";
+    }
     op.retried[key] = image.name ?? image.id;
     delete op.errorSeen[key];
     if (this.files && source.local_path)
@@ -299,10 +325,17 @@ export class DeploymentEngine {
       const pre = await this.files.preflight(op.project_id!, [
         { service: key, ...source, ports: [] },
       ]);
-      if (pre.missing.length) return "fail";
+      if (pre.missing.length) {
+        attempt.next = "not rebuilt: the Dockerfile is no longer on the disk";
+        return "fail";
+      }
     }
     delete op.images[key];
-    op.message = `Build for ${key} failed; the MCP re-checked the source files and is rebuilding once under a new name.`;
+    attempt.next =
+      cause.kind === "transient"
+        ? "rebuilt once under a new name after re-checking the source files (likely transient)"
+        : "rebuilt once under a new name after re-checking the source files (cause uncertain)";
+    op.message = `Build for ${key} failed (${cause.kind === "transient" ? "likely transient" : "cause uncertain"}); the MCP re-checked the source files and is rebuilding once under a new name.`;
     return "retry";
   }
   private async buildFailed(
@@ -315,6 +348,20 @@ export class DeploymentEngine {
   ) {
     const link = this.deskLink(op.project_id!, deskId);
     const first = op.retried?.[key];
+    const log = await this.logs?.settle(image.id, "build");
+    const lines = log?.lines ?? [];
+    const found = diagnostics(lines);
+    const attempt = op.attempts?.[key]?.find((a) => a.image_id === image.id);
+    const cause = attempt
+      ? { kind: attempt.cause, reason: attempt.reason }
+      : classify(lines);
+    const coverage = !log
+      ? "none"
+      : log.complete
+        ? "complete"
+        : log.state === "live"
+          ? "live"
+          : "partial";
     op.status = "failed";
     op.failure = {
       stage: "build",
@@ -324,14 +371,47 @@ export class DeploymentEngine {
       image_name: image.name,
       first_image_name: first,
       desk_link: link,
+      ...(lines.length ? { log_tail: lines.slice(-20) } : {}),
+      ...(found.lines.length
+        ? {
+            diagnostics: found.lines,
+            diagnostics_found: found.found,
+            diagnostics_omitted: found.omitted,
+          }
+        : {}),
+      log_coverage: coverage,
+      log_lines_kept: lines.length,
+      cause: cause.kind,
+      cause_reason: cause.reason,
+      ...(lines.length
+        ? {
+            logs_hint: `get_logs with image_id ${image.id} shows up to 500 of the ${lines.length} kept lines.`,
+          }
+        : {}),
     };
-    const log = await this.logs?.peek(image.id, "build", 20);
-    if (log) op.failure.log_tail = log.lines;
-    op.message = `Image build${service ? ` for ${service}` : ""} failed${first ? ` twice (${first}, then ${image.name} after re-checking the files)` : ` (${image.name})`}. ${
-      log
-        ? "The last build log lines are in failure.log_tail (get_logs with the image ID shows up to 500)."
-        : `No build log was captured. To see the error, open the desk (${link}), rebuild ${dockerfile} from the UI and watch the live log.`
-    } Fix the Dockerfile or source, then deploy again.`;
+    const tries = first
+      ? ` twice (${first}, then ${image.name} after re-checking the files)`
+      : ` (${image.name})`;
+    const covered =
+      coverage === "complete"
+        ? "The MCP followed the build log to its end."
+        : coverage === "partial"
+          ? "The kept build log may be incomplete (the connection broke or the MCP joined late)."
+          : coverage === "live"
+            ? "The build log was still streaming when this was written; it may be incomplete."
+            : `No build log was captured: Constructor serves build logs only while the build runs. To see the error, open the desk (${link}), rebuild ${dockerfile} from the UI and watch the live log.`;
+    const why =
+      cause.kind === "compile"
+        ? `Cause: the sources do not compile${attempt?.next?.startsWith("not rebuilt automatically") ? "; not rebuilt automatically, because an identical rebuild fails the same way" : ""}.`
+        : cause.kind === "transient"
+          ? `Likely cause: ${cause.reason}.`
+          : `Cause unknown: ${cause.reason}.`;
+    const errors = found.lines.length
+      ? ` failure.diagnostics has ${found.found} error${found.found === 1 ? "" : "s"} from the build log${found.omitted ? ` (${found.omitted} left out)` : ""}; failure.log_tail has its last lines.`
+      : lines.length
+        ? " The log shows no error the MCP recognises; failure.log_tail has its last lines."
+        : "";
+    op.message = `Image build${service ? ` for ${service}` : ""} failed${tries}. ${why}${errors} ${covered} Fix the Dockerfile or source, then repeat the call with deployment_id and this service with its build (builds that succeeded are kept).`;
   }
   /** Poll public URLs after start until they answer or readinessSeconds pass. */
   private async ready(op: Operation, appId: string) {
@@ -1002,6 +1082,51 @@ export class DeploymentEngine {
     if (!op) bad("Deployment ID not found.");
     return this.view(op, false);
   }
+  /**
+   * The project of an application, for an update that names only application_id. Earlier
+   * deployments on this machine are asked first, then every project with deployment on; the
+   * answer is used only when exactly one project has the application. Never by name.
+   */
+  async locateApplication(applicationId: string) {
+    const check = async (project: string) => {
+      try {
+        return (await this.apps(project)).some((a) => a.id === applicationId);
+      } catch (err) {
+        if (err instanceof ToolError && err.code === "needs_key") throw err;
+        return false;
+      }
+    };
+    const known = new Set<string>();
+    for (const id of await this.store.ids()) {
+      const op = await this.store.load(id).catch(() => undefined);
+      if (
+        op?.application_id === applicationId &&
+        op.project_id &&
+        op.endpoint === this.store.endpoint
+      )
+        known.add(op.project_id);
+    }
+    for (const p of known) if (await check(p)) return p;
+    const projects = (await this.rows("/projects")).filter(
+      (p) => p.deployment_enabled,
+    );
+    const found: { id: string; name: string }[] = [];
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(6, projects.length) }, async () => {
+        while (next < projects.length) {
+          const p = projects[next++];
+          if (await check(p.id)) found.push({ id: p.id, name: p.name });
+        }
+      }),
+    );
+    if (found.length === 1) return found[0].id;
+    bad(
+      found.length
+        ? `Application ${applicationId} is in several projects (${found.map((p) => `${p.name}: ${p.id}`).join(", ")}). Repeat update_app with the right project_id.`
+        : `Application ${applicationId} was not found in any project with deployment on. Call get_deployment with no arguments: it lists every application with its project_id and service IDs. Then repeat update_app with project_id (or desk_url), application_id and the services.`,
+    );
+  }
   /** Map of every deployment-enabled project with its applications and services. */
   private async overview() {
     const all = await this.rows("/projects");
@@ -1025,6 +1150,11 @@ export class DeploymentEngine {
                   status: v.status,
                   image_id: v.image_id,
                   public_url: v.public_url,
+                  volumes: (v.volumes ?? []).map((x: any) => ({
+                    name: x.name,
+                    mount_point: x.mount_point,
+                    size_gb: x.size_gb,
+                  })),
                   ports: (v.ports ?? []).map((x: any) => ({
                     number: x.number,
                     public: !!x.expose_to_internet,
@@ -1213,9 +1343,21 @@ export class DeploymentEngine {
         };
         op.message = `${op.failure.stage} failed${op.failure.service ? ` for ${op.failure.service}` : ""}. Please check the logs in Constructor.`;
         const id = op.failure.service && op.services[op.failure.service];
-        const log = id && (await this.logs?.peek(id, "service", 20));
+        const log = id && (await this.logs?.peek(id, "service", 200));
         if (log) {
-          op.failure = { ...op.failure, log_tail: log.lines };
+          const found = diagnostics(log.lines);
+          op.failure = {
+            ...op.failure,
+            log_tail: log.lines.slice(-20),
+            ...(found.lines.length
+              ? {
+                  diagnostics: found.lines,
+                  diagnostics_found: found.found,
+                  diagnostics_omitted: found.omitted,
+                }
+              : {}),
+            logs_hint: `get_logs with service_id ${id} shows up to 500 lines.`,
+          };
           op.message = `${op.failure.stage} failed for ${op.failure.service}. The last service log lines are in failure.log_tail (get_logs with the service ID shows up to 500).`;
         }
       }
@@ -1792,43 +1934,98 @@ export class DeploymentEngine {
       message:
         op.message ??
         (readiness === "http_ok"
-          ? `Started; the public URL answers (${names.map((n) => `${n}: HTTP ${checks[n].status}`).join(", ")}).`
+          ? `Started; the public URL answers (${names.map((n) => `${n} ${checks[n].url}: HTTP ${checks[n].status}`).join(", ")}).`
           : readiness === "no_public_url"
             ? "Started. No public port, so readiness was not checked over HTTP."
             : `Started, but ${failing.map((n) => `${n} (${checks[n].url}: ${checks[n].status === null ? "no answer" : `HTTP ${checks[n].status}`})`).join(", ")} did not answer within ${this.api.config.readinessSeconds ?? 60} s. ${silentHint(op.readiness.silent)}`),
     };
   }
+  /**
+   * The builds of this operation: each service's current image with its status, name and
+   * age, plus what the kept build log shows (coverage, steps with their durations, the step
+   * running now). Constructor reports only build_status; the rest comes from the log stamps.
+   */
+  private async buildViews(op: Operation, all: any[]) {
+    const views = [];
+    for (const [service, id] of Object.entries(op.images)) {
+      const im = all.find((x) => x.id === id);
+      const log = await this.logs
+        ?.peek(id, "build", 2000)
+        .catch(() => undefined);
+      const lines = log?.lines ?? [];
+      const st = steps(lines);
+      views.push({
+        service,
+        id,
+        name: im?.name,
+        build_status: im?.build_status ?? "unknown",
+        ...(im?.created_at ? { requested_at: im.created_at } : {}),
+        log: {
+          coverage: !log
+            ? "none"
+            : log.complete
+              ? "complete"
+              : log.state === "live"
+                ? "live"
+                : "partial",
+          lines_kept: lines.length,
+          ...(log?.last_received_at
+            ? { last_line_at: log.last_received_at }
+            : {}),
+          ...(st.length ? { steps: st } : {}),
+        },
+      });
+    }
+    return views;
+  }
   private async view(op: Operation, cache = true): Promise<any> {
     let services: any[] = [];
     let images: any[] = [];
     try {
-      if (op.project_id && Object.keys(op.images).length) {
-        const all = await this.images(op.project_id);
-        images = Object.entries(op.images).map(([service, id]) => ({
-          service,
-          id,
-          build_status: all.find((x) => x.id === id)?.build_status ?? "unknown",
-        }));
-      }
+      if (op.project_id && Object.keys(op.images).length)
+        images = await this.buildViews(op, await this.images(op.project_id));
       if (op.application_id && op.project_id) {
         const a = await this.app(op.project_id, op.application_id);
-        services = a.services.map((s: any) =>
-          this.observed(publicService(s, op.project_id!, op.application_id!)),
-        );
+        services = a.services.map((s: any) => {
+          const v = this.observed(
+            publicService(s, op.project_id!, op.application_id!),
+          );
+          const failed = op.failure?.service === s.name;
+          const attempted =
+            (failed && op.failure?.image_id) || op.images[s.name];
+          // Whether the service runs what this operation built: never assume it does.
+          return attempted
+            ? {
+                ...v,
+                attempted_image_id: attempted,
+                runs_attempted_image: v.image_id === attempted,
+              }
+            : v;
+        });
       }
     } catch (err) {
       if (!(err instanceof ToolError)) throw err;
     }
+    const end = terminal.has(op.status)
+      ? Date.parse(op.updated_at)
+      : Date.now();
     const result = {
       deployment_id: op.id,
       operation: op.kind,
       status: op.status,
       project_id: op.project_id,
       application_id: op.application_id,
+      application_name: op.input?.application_name,
+      created_at: op.created_at,
+      elapsed_seconds: Math.max(
+        0,
+        Math.round((end - Date.parse(op.created_at)) / 1000),
+      ),
       images,
       services,
       failure: op.failure,
       build_retried: op.retried,
+      ...(op.attempts ? { build_attempts: op.attempts } : {}),
       replaced: op.replaced,
       volumes_to_wipe: op.volumes_to_wipe,
       ...this.readinessView(op),
@@ -1848,7 +2045,7 @@ export class DeploymentEngine {
         : {}),
       next_action:
         op.status === "failed"
-          ? "Tell the user which stage/service failed and pass on the message. failure.log_tail has the last log lines when the MCP captured them; get_logs shows more. Do not use browser or other tools to investigate."
+          ? "Tell the user which stage/service failed and pass on the message. The text lists the errors found in the log (failure.diagnostics) or its last lines (failure.log_tail), with how much of the log was captured; get_logs with the image or service ID shows more. Do not use browser or other tools to investigate."
           : terminal.has(op.status)
             ? undefined
             : op.status === "needs_key"

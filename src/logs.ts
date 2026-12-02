@@ -9,6 +9,7 @@ import {
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { PlatformApi, ToolError, segment } from "./api.js";
+import { redact } from "./diagnose.js";
 
 /** Lines kept per build or service, in memory and in its file. */
 export const KEEP = 2000;
@@ -41,6 +42,12 @@ interface Log {
   state: LogState;
   /** Timestamp of the newest line, to skip the history a reconnect replays. */
   last?: string;
+  /** Lines seen with that same timestamp (one write can stamp several lines alike). */
+  lastCount?: number;
+  /** This connection is replaying lines already kept; ends at the first newer line. */
+  replaying?: boolean;
+  /** Lines with timestamp `last` seen during this replay. */
+  replaySame?: number;
   /** Times a new container was seen starting while followed (services). */
   restarts: string[];
   /** This connection has not shown a stamped line yet, so it may be a replay or a new container. */
@@ -56,6 +63,8 @@ interface Log {
   error?: string;
   reader?: Promise<void>;
   saved: number;
+  /** Lines kept in all, including those older than KEEP that were dropped. */
+  total: number;
   /** When the MCP had this log open; anything printed outside these periods is lost. */
   watched: Period[];
 }
@@ -75,6 +84,14 @@ export interface LogView {
   restarted_at?: string[];
   /** When the MCP followed this log; lines printed outside these periods were never seen. */
   watched?: Period[];
+  /**
+   * A build log the MCP followed to its end without a connection problem: these lines are all
+   * the build printed (but for `dropped` older ones). False while live, after an error, or
+   * without lines.
+   */
+  complete?: boolean;
+  /** Older lines dropped to keep the last KEEP. */
+  dropped?: number;
   message?: string;
 }
 
@@ -124,6 +141,7 @@ export class LogFollower {
         restarts: [],
         state: "live",
         saved: 0,
+        total: 0,
         watched: [],
       };
       this.logs.set(`${kind}:${id}`, log);
@@ -168,6 +186,23 @@ export class LogFollower {
         await delay(100);
     }
     return this.view(id, log, count);
+  }
+
+  /** How long settle() waits for a build log to end; tests shorten it. */
+  settleMs = 5000;
+  /**
+   * All kept lines of a build that just ended, after waiting (up to settleMs) for its stream
+   * to deliver the last lines and close: a failure is read from the final log, not an early
+   * live one. Undefined when the MCP has no lines.
+   */
+  async settle(id: string, kind: LogKind = "build") {
+    let log = this.logs.get(`${kind}:${id}`) ?? (await this.load(id, kind));
+    if (!log) return undefined;
+    if (!log.reader && log.state !== "finished") this.follow(id, kind);
+    log = this.logs.get(`${kind}:${id}`)!;
+    const deadline = Date.now() + this.settleMs;
+    while (log.reader && Date.now() < deadline) await delay(100);
+    return log.lines.length ? this.view(id, log, KEEP) : undefined;
   }
 
   /** Kept lines without contacting the platform. */
@@ -224,12 +259,20 @@ export class LogFollower {
       log.lines.length > lines.length
         ? `${log.lines.length} lines are kept; ask for more with lines (up to ${SHOW}).`
         : undefined;
+    const dropped = Math.max(0, log.total - log.lines.length);
     return {
       kind: log.kind,
       id,
       state: log.state,
       lines,
       last_received_at: log.received,
+      ...(service
+        ? {}
+        : {
+            complete:
+              log.state === "finished" && !log.error && log.lines.length > 0,
+          }),
+      ...(dropped ? { dropped } : {}),
       ...(restarts
         ? { restarts_seen: restarts, restarted_at: log.restarts }
         : {}),
@@ -272,6 +315,8 @@ export class LogFollower {
         failures = 0;
         log.fresh = true;
         log.pending = [];
+        log.replaying = !!log.last;
+        log.replaySame = 0;
         let partial = "";
         const decoder = new TextDecoder();
         for await (const chunk of response.body) {
@@ -344,8 +389,19 @@ export class LogFollower {
         for (const h of held) this.keep(log, h);
       }
     }
-    if (log.last && stamp <= log.last) return; // replayed after a reconnect
-    log.last = stamp;
+    // A reconnect replays what is kept: skip up to the last line seen, counting lines that
+    // share its stamp. On a live stream equal stamps are new lines, never repeats.
+    if (log.replaying && log.last) {
+      if (stamp < log.last) return;
+      if (stamp === log.last && ++log.replaySame! <= (log.lastCount ?? 1))
+        return;
+      log.replaying = false;
+    }
+    if (stamp === log.last) log.lastCount = (log.lastCount ?? 1) + 1;
+    else {
+      log.last = stamp;
+      log.lastCount = 1;
+    }
     // A line that is only a timestamp carries nothing to show.
     if (line.length > stamp.length) this.keep(log, line);
   }
@@ -361,6 +417,7 @@ export class LogFollower {
 
   private keep(log: Log, line: string) {
     log.received = new Date().toISOString();
+    line = redact(line);
     if (line === log.previous && log.lines.length) {
       log.repeats = (log.repeats ?? 1) + 1;
       log.lines[log.lines.length - 1] = `${line} (×${log.repeats})`;
@@ -368,6 +425,7 @@ export class LogFollower {
     }
     log.previous = line;
     log.repeats = 1;
+    log.total++;
     log.lines.push(line.length > WIDTH ? line.slice(0, WIDTH) + "…" : line);
     if (log.lines.length > KEEP) log.lines.shift();
   }
@@ -384,10 +442,12 @@ export class LogFollower {
           state: log.reader && !force ? "live" : log.state,
           lines: log.lines,
           last: log.last,
+          last_count: log.lastCount,
           restarts: log.restarts,
           received: log.received,
           error: log.error,
           watched: log.watched,
+          total: log.total,
         }),
         { mode: 0o600 },
       );
@@ -409,10 +469,12 @@ export class LogFollower {
         lines: Array.isArray(kept.lines) ? kept.lines.slice(-KEEP) : [],
         state: kept.state === "finished" ? "finished" : "unavailable",
         last: kept.last,
+        lastCount: Number.isInteger(kept.last_count) ? kept.last_count : 1,
         restarts: Array.isArray(kept.restarts) ? kept.restarts : [],
         received: kept.received,
         error: kept.error,
         saved: 0,
+        total: Number.isInteger(kept.total) ? kept.total : 0,
         watched: Array.isArray(kept.watched)
           ? kept.watched.filter((p: any) => typeof p?.from === "string")
           : [],

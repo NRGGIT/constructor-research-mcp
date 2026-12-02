@@ -214,6 +214,17 @@ export class DeploymentRuntime {
       status: op.status,
       project_id: op.project_id,
       application_id: op.application_id,
+      created_at: op.created_at,
+      elapsed_seconds: Math.max(
+        0,
+        Math.round(
+          ((terminal.has(op.status) || paused.has(op.status)
+            ? Date.parse(op.updated_at)
+            : Date.now()) -
+            Date.parse(op.created_at)) /
+            1000,
+        ),
+      ),
       readiness: ready.readiness,
       readiness_checks: ready.readiness_checks,
       message:
@@ -231,7 +242,7 @@ export class DeploymentRuntime {
           : "background",
       next_action:
         op.status === "failed"
-          ? "Tell the user which stage/service failed and pass on the message. failure.log_tail has the last log lines when the MCP captured them; get_logs shows more. Do not investigate using browser or other tools."
+          ? "Tell the user which stage/service failed and pass on the message. The text lists the errors found in the log (failure.diagnostics) or its last lines (failure.log_tail), with how much of the log was captured; get_logs with the image or service ID shows more. Do not investigate using browser or other tools."
           : op.status === "needs_key"
             ? `${this.engine.api.keyHelp("Constructor rejected the access key, or none is set.")} Then check this deployment again.`
             : op.status === "needs_upload"
@@ -242,7 +253,7 @@ export class DeploymentRuntime {
                   ? "Inspect the uncertain mutation in Constructor before submitting a new operation."
                   : terminal.has(op.status)
                     ? undefined
-                    : `NOT FINISHED: do not answer the user yet. Run now, in the foreground: \`${waitCommand(this.engine.api.config, [op.id])}\`. It returns when the deployment ends and prints the public URL or what failed. No shell: call get_deployment with this deployment_id and wait_seconds=45 again, until it is finished.`,
+                    : `NOT FINISHED: do not answer the user yet. Run now, in the foreground: \`${waitCommand(this.engine.api.config, [op.id])}\`. It returns when the deployment ends and prints the public URL or what failed; do not pipe it (\`| tail\` hides its exit code: 0 finished, 2 failed or needs the user, 3 still running). No shell: call get_deployment with this deployment_id and wait_seconds=45 again, until it is finished.`,
     };
   }
   private async wait(id: string, milliseconds: number) {

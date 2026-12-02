@@ -48,6 +48,7 @@ import {
   movePathInput,
   deletePathInput,
 } from "./schemas.js";
+import { render } from "./text.js";
 
 async function main() {
   const config = configFromEnv();
@@ -79,6 +80,15 @@ async function main() {
     notes: string[],
   ) => {
     const begun = Date.now();
+    // An update with only application_id: the project that has it, when exactly one does.
+    if (!single && !a.project_id && !a.deployment_id && a.application_id) {
+      const project = await engine.locateApplication(a.application_id);
+      notes.push(
+        `Used project_id ${project}, the only project with application ${a.application_id}; pass project_id next time.`,
+      );
+      const { project_name: _n, ...rest } = a;
+      a = { ...rest, project_id: project };
+    }
     // No target anywhere: a new project, named by the agent, or a clear ask for that name.
     if (!single && !a.project_id && !a.deployment_id && a.services) {
       if (!a.project_name?.trim())
@@ -312,7 +322,7 @@ async function main() {
     { name: "constructor-research", version: VERSION },
     {
       instructions: withDesk(
-        `Access: the MCP works with one Constructor and the user's personal access key for it, set up outside the chat. When a tool returns needs_key, pass its instructions on to the user; never ask for the key in the chat. Never read the key file or call Constructor's API yourself (curl, scripts): everything goes through these tools, and if they cannot do something, tell the user. Where to act: use the project or desk the user named, now or earlier in the conversation; a desk link (the browser address of a desk, with /projects/<project>/desks/<desk>) goes in desk_url. Do not pick an existing project yourself. When the user named none, do not ask: call deploy_app with project_name, a short name (one to three words, from the app), and the MCP creates a new project with deployment on; tell the user a new Constructor project with that name is created for the app. Given a project only (project_id), the MCP uses its only desk, or creates one for a deploy when there is none; when the project has several desks it returns desk_choice_required with their names and links: ask the user which one. Ask the user only before replacing, renaming or deleting files on a disk, once per request for the whole list (the tools return confirm_required); creating folders and uploading new files need no question. ${RULES} For a local app, pass build.local_path (the folder with the Dockerfile) and deploy_app uploads it first. A service can also take image: a public registry reference (repo:tag) that runs unchanged. The MCP uses the copy in the project when there is one (list_images shows source and reference), otherwise adds it to the project as an external image, with no desk and no build; if Constructor refuses it (image_refused), tell the user the reason. Hardware: leave it out; the default is used. Set hardware minimums only when the app cannot run without a GPU or a lot of RAM. Use deploy_app/update_app once for the WHOLE application. The MCP builds, resolves service URLs, configures and starts services in the background. IDs are automatic. To wait, run the wait command that next_action names (with a shell), or call get_deployment(wait_seconds=45) again until it is finished; never perform the deployment steps yourself. Never end the turn while a deployment the user asked for is still running. When the user asks to deploy or build, wait until the deployment is finished before answering, then give the public URL or what failed. On failure, tell the user the failed stage/service; failure.log_tail and get_logs show the last build or service log lines. Do not use browser or debugging tools. To remove applications, services or images, use delete_resources (it asks the user first). For source files: sync_files to the desk before building (the MCP checks each Dockerfile on the disk and reports warnings); after a needs_upload pause, sync and call get_deployment with files_uploaded=true. Started is not readiness.`,
+        `Access: the MCP works with one Constructor and the user's personal access key for it, set up outside the chat. When a tool returns needs_key, pass its instructions on to the user; never ask for the key in the chat. Never read the key file or call Constructor's API yourself (curl, scripts): everything goes through these tools, and if they cannot do something, tell the user. Where to act: use the project or desk the user named, now or earlier in the conversation; a desk link (the browser address of a desk, with /projects/<project>/desks/<desk>) goes in desk_url. Do not pick an existing project yourself. When the user named none, do not ask: call deploy_app with project_name, a short name (one to three words, from the app), and the MCP creates a new project with deployment on; tell the user a new Constructor project with that name is created for the app. Given a project only (project_id), the MCP uses its only desk, or creates one for a deploy when there is none; when the project has several desks it returns desk_choice_required with their names and links: ask the user which one. Ask the user only before replacing, renaming or deleting files on a disk, once per request for the whole list (the tools return confirm_required); creating folders and uploading new files need no question. ${RULES} For a local app, pass build.local_path (the folder with the Dockerfile) and deploy_app uploads it first. A service can also take image: a public registry reference (repo:tag) that runs unchanged. The MCP uses the copy in the project when there is one (list_images shows source and reference), otherwise adds it to the project as an external image, with no desk and no build; if Constructor refuses it (image_refused), tell the user the reason. Hardware: leave it out; the default is used. Set hardware minimums only when the app cannot run without a GPU or a lot of RAM. Use deploy_app/update_app once for the WHOLE application. The MCP builds, resolves service URLs, configures and starts services in the background. IDs are automatic. To wait, run the wait command that next_action names (with a shell), or call get_deployment(wait_seconds=45) again until it is finished; never perform the deployment steps yourself. Never end the turn while a deployment the user asked for is still running. When the user asks to deploy or build, wait until the deployment is finished before answering, then give the public URL or what failed. On failure, tell the user the failed stage/service and the errors the result lists (taken from the whole kept log, with how much of it was captured); get_logs shows more. Do not use browser or debugging tools. To remove applications, services or images, use delete_resources (it asks the user first). For source files: sync_files to the desk before building (the MCP checks each Dockerfile on the disk and reports warnings); after a needs_upload pause, sync and call get_deployment with files_uploaded=true. Started is not readiness.`,
       ),
     },
   );
@@ -376,14 +386,7 @@ async function main() {
             content: [
               {
                 type: "text" as const,
-                text:
-                  result.text ??
-                  (result.status
-                    ? `${result.status}${result.deployment_id ? ` (${result.deployment_id})` : ""}${result.message ? `: ${result.message}` : ""}${result.execution === "background" && result.next_action ? `\n${result.next_action}` : ""}`
-                    : name === "get_deployment" &&
-                        Array.isArray(result.applications)
-                      ? `Project ${result.project_id}. Applications: ${result.applications.length ? result.applications.map((a: any) => `${a.name} (application_id: ${a.id}); services: ${(a.services ?? []).map((s: any) => `${s.name} (service_id: ${s.id})${s.public_url ? ` ${s.public_url}` : ""}`).join(", ") || "none"}`).join("; ") : "none"}.`
-                      : `Discovery result: ${result.total !== undefined ? result.total + " images" : Object.keys(result).join(", ")}. See structuredContent for details.`),
+                text: render(result),
               },
             ],
             // A preformatted text (build logs) is not repeated in structuredContent.
@@ -496,7 +499,7 @@ async function main() {
   );
   register(
     "update_app",
-    "Update/add selected services in one request; preserve omitted settings. MCP handles builds, links and restarts in the background. Environment variables merge; supplied port/volume lists replace their lists. Resume a failed update using deployment_id and service overrides. The Dockerfile rules in deploy_app apply.",
+    "Update/add selected services of an existing application in one request; preserve omitted settings. Needs project_id (or desk_url), application_id and services: get_deployment with no arguments lists every application with its project_id, application_id and service IDs (without project_id the MCP looks it up from application_id, only when one project has it). Name existing services by service_id or their current name; they keep their IDs and volumes. MCP handles builds, links and restarts in the background. Environment variables merge; supplied port/volume lists replace their lists. Resume a failed update using deployment_id and service overrides. The Dockerfile rules in deploy_app apply.",
     updateInput,
     checked((a) => runtime.update(a)),
     false,

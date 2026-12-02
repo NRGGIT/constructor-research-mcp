@@ -44,10 +44,10 @@ test("wait returns once the MCP finishes the deployment and summarises it", asyn
     assert.equal(r.code, EXIT.done);
     assert.equal(r.results[0].status, "started");
     const output = summary(r);
-    assert.match(output, /Application ID: [a-z0-9]+\./);
+    assert.match(output, /application_id: [a-z0-9]+\)/);
     assert.match(
       output,
-      /Services: web \(service_id: service1001\) running https:\/\//,
+      /- web \(service_id: service1001\): running; runs the image this deployment built .*public URL: https:\/\//,
     );
     assert.deepEqual(await active(f.store), []);
   } finally {
@@ -95,7 +95,10 @@ test("a failed deployment needs the user", async () => {
       pollMs: 20,
     });
     assert.equal(r.code, EXIT.attention);
-    assert.match(summary(r), /: failed\..*Next: /);
+    assert.match(
+      summary(r),
+      /: failed, took [\dms ]+\.[\s\S]*Failure: stage build, service web[\s\S]*Next: /,
+    );
   } finally {
     await mcp.close();
     await f.close();
@@ -163,9 +166,15 @@ test("hooks: Codex continues the turn with the outcome, Claude Code is woken wit
     assert.equal(codex.code, 0);
     const out = JSON.parse(codex.stdout);
     assert.equal(out.decision, "block");
-    assert.match(out.reason, new RegExp(`${deployment_id}: started`));
+    assert.match(
+      out.reason,
+      new RegExp(`${deployment_id} \\(deploy\\): started`),
+    );
     assert.equal(claude.code, 2);
-    assert.match(claude.stderr, new RegExp(`${deployment_id}: started`));
+    assert.match(
+      claude.stderr,
+      new RegExp(`${deployment_id} \\(deploy\\): started`),
+    );
 
     // Already finished when the tool returned: no second wake-up.
     r = await cli(

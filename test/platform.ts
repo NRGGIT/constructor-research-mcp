@@ -486,6 +486,7 @@ export async function platform() {
   engine.probeUrl = async () => db.probeStatus ?? 200;
   const buildLogs = new LogFollower(api);
   buildLogs.retryMs = [10, 10, 10];
+  buildLogs.settleMs = 300;
   engine.logs = buildLogs;
   return {
     db,

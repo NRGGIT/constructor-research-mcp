@@ -316,3 +316,41 @@ test("kept log files are rotated: old ones go, then the oldest beyond the size l
     await f.close();
   }
 });
+
+test("lines written together share a stamp: all are kept live, and a reconnect does not repeat them", async () => {
+  const f = await platform();
+  try {
+    const id = "build0003";
+    const same = "2026-12-02T13:52:25.000000001Z";
+    f.db.log(
+      id,
+      at(1, "STEP 4/4: RUN cargo build"),
+      `${same} error[E0432]: unresolved import`,
+      `${same}  --> src/program.rs:3:5`,
+      `${same} error[E0308]: mismatched types`,
+    );
+    let r = await f.logs.tail(id, "build", 50);
+    assert.equal(r.lines.length, 4, r.lines.join("\n"));
+    // A dropped connection replays everything; then one more line with the same stamp.
+    f.db.cutLogs(id);
+    await eventually(() => f.db.logRequests >= 2);
+    f.db.log(id, `${same} error: could not compile`);
+    await eventually(
+      async () => (await f.logs.peek(id, "build", 50))!.lines.length === 5,
+    );
+    await delay(100);
+    r = (await f.logs.peek(id, "build", 50))!;
+    assert.deepEqual(
+      r.lines.map((l) => l.slice(31)),
+      [
+        "STEP 4/4: RUN cargo build",
+        "error[E0432]: unresolved import",
+        " --> src/program.rs:3:5",
+        "error[E0308]: mismatched types",
+        "error: could not compile",
+      ],
+    );
+  } finally {
+    await f.close();
+  }
+});
