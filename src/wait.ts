@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { mkdir } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { configFromEnv } from "./config.js";
+import { CHANNEL, configFromEnv } from "./config.js";
 import { PlatformApi } from "./api.js";
 import { StateStore } from "./store.js";
 import { DeploymentEngine, terminal } from "./deployment.js";
@@ -145,8 +145,7 @@ async function claim(dir: string, id: string) {
 }
 
 /** The hook entry each client needs, as in examples/ (claude-hooks.json, codex-hooks.json). */
-const HOOK =
-  "npx -y -p constructor-research-mcp@latest constructor-research-wait";
+const HOOK = `npx -y -p constructor-research-mcp@${CHANNEL} constructor-research-wait`;
 const HOOKS = {
   codex: {
     file: () =>

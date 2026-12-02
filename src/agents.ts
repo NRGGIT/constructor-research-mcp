@@ -22,9 +22,11 @@ import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseToml } from "smol-toml";
 import { DESK_ENV } from "./desk.js";
+import { CHANNEL } from "./config.js";
 
 export const SERVER = "constructor-research";
-export const PACKAGE_SPEC = "constructor-research-mcp@latest";
+/** A beta stays on beta: its installer must not point agents back at latest. */
+export const PACKAGE_SPEC = `constructor-research-mcp@${CHANNEL}`;
 
 export type Scope = "project" | "global";
 export type Kind =

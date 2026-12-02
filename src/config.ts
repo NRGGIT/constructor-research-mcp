@@ -130,6 +130,10 @@ export function waitCommand(config: Config, ids: string[]) {
   return `${env}${waitProgram()} ${ids.join(" ")}`;
 }
 
+/** The npm dist-tag this version is published under: a prerelease (0.6.7-beta.0) goes to beta. */
+export const channel = (version: string) =>
+  version.includes("-") ? "beta" : "latest";
+
 /** This package's version, as published; the server reports it on connect. */
 export const VERSION: string = JSON.parse(
   readFileSync(
@@ -137,6 +141,8 @@ export const VERSION: string = JSON.parse(
     "utf8",
   ),
 ).version;
+/** Where agents and hooks set up by this version get the MCP from: the same channel. */
+export const CHANNEL = channel(VERSION);
 
 /**
  * How to run the wait CLI of this very version. Run through npx, the MCP lives in npx's

@@ -20,7 +20,14 @@ import {
   mcpCommand,
   mergeJson,
   writeToml,
+  PACKAGE_SPEC,
 } from "../src/agents.js";
+import { channel } from "../src/config.js";
+
+test("a beta installs and hooks agents on beta; a release on latest", () => {
+  assert.equal(channel("0.6.7-beta.0"), "beta");
+  assert.equal(channel("0.6.7"), "latest");
+});
 
 const spec = mcpCommand("darwin");
 const temp = () => mkdtempSync(join(tmpdir(), "cr-install-test-"));
@@ -31,7 +38,7 @@ const server = resolve(import.meta.dirname, "..", "dist", "server.js");
 test("the entry runs the published package; on Windows through cmd", () => {
   assert.deepEqual(spec, {
     command: "npx",
-    args: ["-y", "constructor-research-mcp@latest"],
+    args: ["-y", PACKAGE_SPEC],
   });
   assert.deepEqual(mcpCommand("win32").args.slice(0, 2), ["/c", "npx"]);
 });
@@ -126,7 +133,7 @@ test("OpenCode: 1.x layout, or 2.x under mcp.servers", () => {
   mergeJson(v1, "opencode", spec, "global");
   assert.deepEqual(json(v1).mcp["constructor-research"], {
     type: "local",
-    command: ["npx", "-y", "constructor-research-mcp@latest"],
+    command: ["npx", "-y", PACKAGE_SPEC],
     enabled: true,
   });
   assert.equal(json(v1).$schema, "https://opencode.ai/config.json");
@@ -174,7 +181,7 @@ test("Codex: replaces the old table and its sub-tables, keeps everything else", 
   assert.ok(text.includes('[profiles.fast]\nmodel = "gpt-5-mini"'));
   assert.ok(
     text.endsWith(
-      '[mcp_servers.constructor-research]\ncommand = "npx"\nargs = ["-y", "constructor-research-mcp@latest"]\nenv_vars = ["ROLOS_PROJECT_ID", "ROLOS_DESK_ID", "ROLOS_API_SERVER", "RESEARCH_PROJECT_ID", "RESEARCH_DESK_ID", "RESEARCH_API_SERVER", "RESEARCH_ACCESS_KEY"]\nstartup_timeout_sec = 60\n',
+      `[mcp_servers.constructor-research]\ncommand = "npx"\nargs = ["-y", "${PACKAGE_SPEC}"]\nenv_vars = ["ROLOS_PROJECT_ID", "ROLOS_DESK_ID", "ROLOS_API_SERVER", "RESEARCH_PROJECT_ID", "RESEARCH_DESK_ID", "RESEARCH_API_SERVER", "RESEARCH_ACCESS_KEY"]\nstartup_timeout_sec = 60\n`,
     ),
   );
   assert.equal(writeToml(file, spec, "global").status, "already");
@@ -346,7 +353,7 @@ test("install: -y writes the entries and saves the key read from stdin, never ec
     assert.equal(statSync(keyFile).mode & 0o777, 0o600);
     assert.ok(
       readFileSync(join(home, ".codex", "config.toml"), "utf8").includes(
-        "constructor-research-mcp@latest",
+        PACKAGE_SPEC,
       ),
     );
     assert.ok(
