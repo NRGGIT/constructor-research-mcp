@@ -14,6 +14,14 @@ export const H = "hhhh1111";
 export const I = "iiii1111";
 /** The access key the fake Constructor accepts. */
 export const KEY = "rk-test-key-0123456789";
+/** Seconds per run time, as Constructor counts them; unlimited never stops. */
+const SECONDS: Record<string, number> = {
+  "2h": 7200,
+  "6h": 21600,
+  "12h": 43200,
+  "24h": 86400,
+  "3d": 259200,
+};
 export async function platform() {
   const dir = await mkdtemp(join(tmpdir(), "constructor-flow-"));
   const db: any = {
@@ -37,7 +45,54 @@ export async function platform() {
     /** Disk D's project folder: path -> contents; folders hold null. */
     dav: new Map<string, Buffer | null>([["", null]]),
     davRequests: [] as { method: string; path: string; checksum?: boolean }[],
+    /** The project owner's account: "normal" (paid) or "trial". */
+    plan: "normal",
+    /** Services the owner may run at once, and how many run in projects the key cannot list. */
+    runningLimit: 10,
+    otherRunning: 0,
   };
+  const invalid = (msg: string) => ({
+    detail: {
+      msg: "Invalid parameters",
+      error_code: 10001,
+      info: { details: msg },
+    },
+  });
+  /** Like Constructor: a trial owner may choose only 2h, 6h or 12h; the current value is kept. */
+  const durationRefused = (value: any, current?: string) =>
+    value !== undefined &&
+    value !== null &&
+    value !== current &&
+    db.plan === "trial" &&
+    !["2h", "6h", "12h"].includes(value);
+  const running = () =>
+    db.applications
+      .flatMap((a: any) => a.services)
+      .filter((s: any) => ["running", "starting"].includes(s.status)).length +
+    db.otherRunning;
+  /** A start counts the run time from now. */
+  const started = (sv: any) => {
+    sv.run_duration ??= "6h";
+    sv.started_at = new Date().toISOString();
+    sv.expires_at =
+      sv.run_duration === "unlimited"
+        ? null
+        : new Date(Date.now() + SECONDS[sv.run_duration] * 1000).toISOString();
+  };
+  /** The run time ran out: Constructor stopped the service. */
+  db.expire = (id: string) => {
+    const sv = db.applications
+      .flatMap((a: any) => a.services)
+      .find((s: any) => s.id === id);
+    sv.status = "stopped";
+    sv.expires_at = new Date(Date.now() - 60000).toISOString();
+  };
+  const withOwner = (p: any) =>
+    p && {
+      ...p,
+      owner: { id: "user", status: db.plan },
+      default_hardware_configuration_id: db.defaultHardware ?? null,
+    };
   /** Build logs: served while a build runs, replayed in full on every connection. */
   const logs = new Map<
     string,
@@ -126,9 +181,15 @@ export async function platform() {
     if (path === db.errorPath)
       return send({ details: { msg: "SECRET", error_code: 10001 } }, 421);
     if (path === "/auth/session")
-      return send({ user: { id: "user" }, refresh_interval: 150 });
+      return send({
+        user: { id: "user", status: db.plan },
+        refresh_interval: 150,
+      });
     if (path === "/projects" && req.method === "GET")
-      return send({ results: db.projects, total: db.projects.length });
+      return send({
+        results: db.projects.map(withOwner),
+        total: db.projects.length,
+      });
     if (path === "/projects" && req.method === "POST") {
       db.projectCreates = (db.projectCreates ?? 0) + 1;
       const p = {
@@ -144,7 +205,7 @@ export async function platform() {
       return send(p);
     }
     if (path === `/projects/${P}` && req.method === "GET")
-      return send(db.projects.find((p: any) => p.id === P));
+      return send(withOwner(db.projects.find((p: any) => p.id === P)));
     if (path === `/projects/${P}/deployment` && req.method === "POST") {
       // Only the project owner may switch deployment on.
       if (db.denyEnable)
@@ -272,7 +333,15 @@ export async function platform() {
       return send({ results: rows, total: rows.length });
     }
     if (path === `/projects/${P}/applications` && req.method === "GET")
-      return send({ results: db.applications, total: db.applications.length });
+      return send({
+        results: db.applications,
+        total: db.applications.length,
+        ...(db.noRunningServices
+          ? {}
+          : {
+              running_services: { running: running(), limit: db.runningLimit },
+            }),
+      });
     if (path === `/projects/${P}/applications` && req.method === "POST") {
       const a = { id: A, name: body.name, project_id: P, services: [] };
       db.applications.push(a);
@@ -314,20 +383,65 @@ export async function platform() {
     }
     const app = db.applications.find((a: any) => a.id === A);
     if (path === `/applications/${A}/services` && req.method === "POST") {
+      if (durationRefused(body.run_duration))
+        return send(invalid("Run duration is not available for trial"), 421);
       const sv = {
+        run_duration: "6h",
         ...body,
         id: `service${n++}`,
         status: "stopped",
         link: null,
+        started_at: null,
+        expires_at: null,
       };
       for (const k of ["ports", "volumes", "environment_variables"])
         sv[k] = sv[k].map((x: any) => ({ ...x, id: x.id ?? `child${n++}` }));
       app.services.push(sv);
       return send(sv);
     }
+    if (path === `/applications/${A}/services` && req.method === "PATCH") {
+      if (
+        app.services.some((x: any) =>
+          durationRefused(body.run_duration, x.run_duration),
+        )
+      )
+        return send(invalid("Run duration is not available for trial"), 421);
+      for (const x of app.services) {
+        x.run_duration = body.run_duration;
+        if (x.status === "running" && x.started_at) {
+          const at = Date.parse(x.started_at);
+          x.expires_at =
+            x.run_duration === "unlimited"
+              ? null
+              : new Date(at + SECONDS[x.run_duration] * 1000).toISOString();
+        }
+      }
+      return send(app);
+    }
     const match = path.match(/^\/services\/([^/]+)(?:\/(start|stop))?$/);
     const sv = app?.services.find((s: any) => s.id === match?.[1]);
     if (match && sv) {
+      if (
+        match[2] === "start" &&
+        !["running", "starting"].includes(sv.status)
+      ) {
+        if (running() >= db.runningLimit)
+          return send(
+            {
+              detail: {
+                msg: "Running services limit reached for the project owner",
+                error_code: 230006,
+              },
+            },
+            421,
+          );
+        started(sv);
+      }
+      if (match[2] === "stop" && sv.status === "starting")
+        return send(
+          { detail: { msg: "Service can not be stopped", error_code: 230002 } },
+          421,
+        );
       if (match[2]) sv.status = match[2] === "start" ? "running" : "stopped";
       sv.link = sv.ports.some((p: any) => p.expose_to_internet)
         ? `https://${sv.id}.constructor.pro`
@@ -339,7 +453,18 @@ export async function platform() {
       req.method === "PATCH"
     ) {
       const sv = app.services.find((s: any) => s.id === path.split("/").at(-1));
+      if (durationRefused(body.run_duration, sv.run_duration))
+        return send(invalid("Run duration is not available for trial"), 421);
+      db.patches = (db.patches ?? 0) + 1;
       Object.assign(sv, body);
+      // Only the run time changed on a running service: it keeps running, recounted from its start.
+      if (body.run_duration && sv.status === "running" && sv.started_at)
+        sv.expires_at =
+          sv.run_duration === "unlimited"
+            ? null
+            : new Date(
+                Date.parse(sv.started_at) + SECONDS[sv.run_duration] * 1000,
+              ).toISOString();
       return send(undefined, 204);
     }
     send({ details: { error_code: 404 } }, 404);
@@ -518,6 +643,8 @@ export async function finish(
       "needs_key",
       "needs_upload",
       "needs_reconciliation",
+      "running_limit",
+      "updated",
     ].includes(result.status);
     n++
   )

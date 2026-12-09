@@ -2,7 +2,7 @@
 // text, never structuredContent, so it must carry what the agent acts on: real IDs, public
 // URLs, statuses, what failed and how to read more. structuredContent stays as it was.
 // Values Constructor did not return read "unavailable"; nothing is guessed.
-import { duration } from "./diagnose.js";
+import { clock, duration } from "./diagnose.js";
 
 /** Longest text for one result; lists beyond it are cut with a count. */
 export const MAX_TEXT = 12000;
@@ -38,11 +38,29 @@ function volumes(s: any) {
   return v.length ? ` volumes: ${v.join(", ")};` : "";
 }
 
+/**
+ * When a service stops by itself: Constructor stops it when its run time, counted from its
+ * last start, ends. Whether a stopped service ran out of time or was stopped is not reported.
+ */
+export function runTime(s: any) {
+  const d = s.run_duration;
+  const end = s.expires_at ? Date.parse(s.expires_at) : NaN;
+  if (["running", "starting"].includes(s.status)) {
+    if (d === "unlimited") return " runs until stopped (run time unlimited);";
+    if (!isNaN(end))
+      return ` stops by itself at ${clock(s.expires_at)} (in ${duration((end - Date.now()) / 1000)}; run time ${val(d)});`;
+    return d ? ` run time ${d};` : "";
+  }
+  if (s.status === "stopped" && !isNaN(end) && end <= Date.now())
+    return ` its run time${d ? ` (${d})` : ""} ended at ${clock(s.expires_at)}, unless it was stopped earlier; start_app starts it again;`;
+  return d ? ` run time ${d};` : "";
+}
+
 /** One line for a service of an application, as get_deployment returns it. */
 function serviceLine(s: any) {
   const id = s.id ?? s.service_id;
   const name = s.name ?? s.service_name;
-  return `  - service ${val(name)} (service_id: ${val(id)}): status ${val(s.status)}; image_id ${val(s.image_id)};${volumes(s)} public URL: ${s.public_url ?? "none (no public port)"}`;
+  return `  - service ${val(name)} (service_id: ${val(id)}): status ${val(s.status)};${runTime(s)} image_id ${val(s.image_id)};${volumes(s)} public URL: ${s.public_url ?? "none (no public port)"}`;
 }
 
 /** An application with its services; for update_app the agent needs all of these IDs. */
@@ -58,7 +76,13 @@ function applicationLines(a: any, project?: string) {
 }
 
 const UPDATE_HINT =
-  "To change an application, call update_app with project_id (or desk_url), application_id and the services to change; existing services keep their IDs and volumes.";
+  "To change an application, call update_app with project_id (or desk_url), application_id and the services to change; existing services keep their IDs and volumes. To change only how long services run, call update_app with application_id and run_duration.";
+
+/** The owner's running services against their limit. */
+const counts = (r: any) =>
+  r?.running !== undefined
+    ? `Running services of the project owner (all their projects): ${r.running} of ${r.limit} allowed at a time.`
+    : undefined;
 
 /** get_deployment with no arguments: every project with deployment on. */
 function overview(r: any) {
@@ -82,6 +106,10 @@ function overview(r: any) {
 function project(r: any) {
   return finish([
     `Project ${r.project_id}.`,
+    counts(r.running_services),
+    r.run_time?.note
+      ? `Run time (owner: ${r.run_time.owner_plan}; allowed: ${r.run_time.allowed.join(", ")}): ${r.run_time.note}`
+      : undefined,
     `Applications (${r.applications.length}):`,
     ...(r.applications.length
       ? some(r.applications, 30, (a: any) => applicationLines(a))
@@ -180,7 +208,7 @@ export function deployment(r: any) {
             : `runs image ${val(s.image_id)}, NOT the image this deployment attempted (${s.attempted_image_id})`;
       const ready = r.readiness_checks?.[s.name];
       lines.push(
-        `  - ${val(s.name)} (service_id: ${val(s.id)}): ${val(s.status)}; ${image};${volumes(s)} public URL: ${s.public_url ?? "none (no public port)"}${ready ? `; answered ${ready.status === null ? "nothing" : `HTTP ${ready.status}`}` : ""}${s.restarts_seen ? `; ${s.restarts_seen} restart(s) seen` : ""}`,
+        `  - ${val(s.name)} (service_id: ${val(s.id)}): ${val(s.status)};${runTime(s)} ${image};${volumes(s)} public URL: ${s.public_url ?? "none (no public port)"}${ready ? `; answered ${ready.status === null ? "nothing" : `HTTP ${ready.status}`}` : ""}${s.restarts_seen ? `; ${s.restarts_seen} restart(s) seen` : ""}`,
       );
     }
     if (svcs.length > 30)
@@ -222,6 +250,34 @@ export function deployment(r: any) {
       );
     if (f.logs_hint) lines.push(f.logs_hint);
   }
+  const l = r.running_limit;
+  if (r.status === "running_limit" && l) {
+    lines.push(
+      `Running services: ${l.running} of ${l.limit} allowed at a time for the project owner${l.plan ? ` (${l.plan} account)` : ""}; this deployment needs ${l.needed.length} more (${l.needed.join(", ")}).`,
+    );
+    if (l.services?.length) {
+      lines.push("Running now, soonest to stop first:");
+      for (const s of l.services)
+        lines.push(
+          `  - ${val(s.project_name)} / ${val(s.application_name)} / ${s.service_name} (project_id: ${s.project_id}, application_id: ${s.application_id}, service_id: ${s.service_id}): ${s.status};${runTime(s)} public URL: ${s.public_url ?? "none"}`,
+        );
+    }
+    if (l.not_visible)
+      lines.push(
+        `${l.not_visible} more running in projects this key cannot list.`,
+      );
+    lines.push(
+      "Options to offer the user:",
+      ...(l.options ?? []).map((o: string, n: number) => `  ${n + 1}. ${o}`),
+    );
+  }
+  if (
+    r.run_time?.note &&
+    ["started", "updated", "running_limit"].includes(r.status)
+  )
+    lines.push(
+      `Run time (owner: ${r.run_time.owner_plan}; allowed: ${r.run_time.allowed.join(", ")}): ${r.run_time.note}`,
+    );
   if (r.volumes_to_wipe?.length)
     lines.push(
       `Volumes that would lose data: ${r.volumes_to_wipe.join("; ")}.`,

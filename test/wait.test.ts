@@ -47,7 +47,7 @@ test("wait returns once the MCP finishes the deployment and summarises it", asyn
     assert.match(output, /application_id: [a-z0-9]+\)/);
     assert.match(
       output,
-      /- web \(service_id: service1001\): running; runs the image this deployment built .*public URL: https:\/\//,
+      /- web \(service_id: service1001\): running;.* runs the image this deployment built .*public URL: https:\/\//,
     );
     assert.deepEqual(await active(f.store), []);
   } finally {

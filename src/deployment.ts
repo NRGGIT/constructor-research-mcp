@@ -4,7 +4,7 @@ import { PlatformApi, ToolError, segment as e } from "./api.js";
 import { StateStore, type Operation } from "./store.js";
 import type { FileManager } from "./files.js";
 import type { LogFollower } from "./logs.js";
-import { classify, diagnostics, steps } from "./diagnose.js";
+import { classify, clock, diagnostics, steps } from "./diagnose.js";
 import {
   deployInput,
   updateInput,
@@ -13,9 +13,14 @@ import {
   lifecycleInput,
   getInput,
   deleteInput,
+  DEFAULT_DURATION,
+  RUN_DURATIONS,
+  TRIAL_DURATIONS,
   type ServiceInput,
 } from "./schemas.js";
 
+export const RUNNING_LIMIT_NEXT =
+  "Tell the user that the owner runs as many services as they may, which services are running, and offer the options listed (running_limit.options); ask which one they want. Do not stop or delete anything the user did not choose. Once a place is free, call get_deployment with this deployment_id: the deployment continues where it stopped.";
 const NOTICE =
   "Start requested; application readiness is unverified. Initial small deployments usually take 1–2 minutes; updates often take tens of seconds. These are estimates.";
 export const terminal = new Set([
@@ -26,6 +31,7 @@ export const terminal = new Set([
   "needs_reconciliation",
   "confirm_required",
   "superseded",
+  "updated",
 ]);
 /** What to check when a public URL does not answer, ordered by how often it was the cause. */
 function silentHint(silent?: string[]) {
@@ -49,6 +55,9 @@ function publicService(s: any, project: string, app: string) {
     name: s.name,
     image_id: s.image_id,
     status: s.status,
+    ...(s.run_duration ? { run_duration: s.run_duration } : {}),
+    ...(s.started_at !== undefined ? { started_at: s.started_at } : {}),
+    ...(s.expires_at !== undefined ? { expires_at: s.expires_at } : {}),
     ports: s.ports,
     volumes: s.volumes,
     environment_variable_names: (s.environment_variables ?? []).map(
@@ -190,6 +199,69 @@ function ownerOnly(err: unknown) {
       err.apiCode,
     );
   return err;
+}
+/** trial or paid, from the project's owner (owner.status); undefined when Constructor does not say. */
+export function planOf(project: any): "trial" | "paid" | undefined {
+  const s = project?.owner?.status;
+  return s === "trial" ? "trial" : s === "normal" ? "paid" : undefined;
+}
+/** Run times the owner may choose. */
+export function allowedDurations(plan?: string): string[] {
+  return plan === "trial" ? [...TRIAL_DURATIONS] : [...RUN_DURATIONS];
+}
+/**
+ * A trial owner may run a service for 2h, 6h or 12h at most: other values are refused here,
+ * before anything changes. A service's current run time is always accepted, as by Constructor.
+ */
+function checkDurations(
+  plan: string | undefined,
+  wanted: { name: string; run_duration?: string; current?: string }[],
+) {
+  if (plan !== "trial") return;
+  const over = wanted.filter(
+    (w) =>
+      w.run_duration &&
+      w.run_duration !== w.current &&
+      !TRIAL_DURATIONS.includes(w.run_duration),
+  );
+  if (over.length)
+    bad(
+      `The owner of this project has a trial account, which runs a service for 2h, 6h or 12h at most; ${over.map((w) => `${w.name}: ${w.run_duration}`).join(", ")} is not allowed. Nothing was changed. Tell the user, and repeat with run_duration 12h or shorter.`,
+    );
+}
+/** What the agent tells the user about run time: the default, the owner's plan and how to change it. */
+function runTimeView(plan?: "trial" | "paid") {
+  return {
+    owner_plan: plan ?? "unknown",
+    allowed: allowedDurations(plan),
+    default_for_new_services: DEFAULT_DURATION,
+    note: `Services stop by themselves when their run time ends, counted from each start (new services: ${DEFAULT_DURATION}).${plan ? "" : " Trial accounts allow only 2h, 6h or 12h."} Tell the user when the app stops and, if it should stay up longer, which run times are allowed. To change it: update_app with application_id and run_duration (no rebuild, no restart). start_app starts a stopped service again.`,
+  };
+}
+/** What the user can do when the owner's running-services limit is reached. */
+function limitOptions(op: Operation) {
+  const l = op.limit!;
+  const over = Math.max(1, l.running + l.needed.length - l.limit);
+  const out: string[] = [];
+  if (l.services.length)
+    out.push(
+      `Stop ${over} running service${over > 1 ? "s" : ""} the user no longer needs (listed above): stop_app with its project_id, application_id and service_names. Then call get_deployment with deployment_id ${op.id}; this deployment continues where it stopped.`,
+    );
+  const soon = l.services.find(
+    (s) => s.expires_at && Date.parse(s.expires_at) > Date.now(),
+  );
+  if (soon)
+    out.push(
+      `Wait: ${soon.application_name ?? soon.application_id}/${soon.service_name} stops by itself at ${clock(soon.expires_at!)} when its run time ends. Then call get_deployment with deployment_id ${op.id}.`,
+    );
+  if (op.kind !== "start" && l.limit > l.running)
+    out.push(
+      `Start fewer services: send a new ${op.kind === "deploy" ? "deploy_app" : "update_app"} with at most ${l.limit - l.running} service${l.limit - l.running > 1 ? "s" : ""} to start.`,
+    );
+  out.push(
+    `Ask Constructor support to raise the limit of ${l.limit} running services for the project owner${l.plan === "trial" ? " (by default a trial account runs 3 at a time, a paid one 10)" : ""}. Then call get_deployment with deployment_id ${op.id}.`,
+  );
+  return out;
 }
 export class DeploymentEngine {
   /** Set by the server so a build retry can re-check and re-upload its sources. */
@@ -417,7 +489,10 @@ export class DeploymentEngine {
   private async ready(op: Operation, appId: string) {
     const seconds = this.api.config.readinessSeconds ?? 60;
     if (!seconds) return true;
-    const ids = Object.values(op.services);
+    // Services this deployment started; one whose run time alone changed was not restarted.
+    const ids = Object.entries(op.services)
+      .filter(([name]) => op.started.includes(name))
+      .map(([, id]) => id);
     for (const id of ids) this.logs?.follow(id, "service");
     const targets = (await this.app(op.project_id!, appId)).services
       .filter(
@@ -440,14 +515,18 @@ export class DeploymentEngine {
     // Not answering: services that printed nothing since start most likely exit before their first line.
     op.readiness.silent = [];
     for (const [name, id] of Object.entries(op.services))
-      if (this.logs && !(await this.logs.peek(id, "service", 1)))
+      if (
+        ids.includes(id) &&
+        this.logs &&
+        !(await this.logs.peek(id, "service", 1))
+      )
         op.readiness.silent.push(name);
     return true;
   }
   private root(project: string) {
     return `/projects/${e(project)}`;
   }
-  private async rows(path: string) {
+  private async page(path: string) {
     const d = await this.api.request("GET", path);
     if (
       !Array.isArray(d.results) ||
@@ -457,7 +536,99 @@ export class DeploymentEngine {
         "incomplete_response",
         "API returned incomplete discovery results; refusing ambiguous resource selection.",
       );
-    return d.results as any[];
+    return d;
+  }
+  private async rows(path: string) {
+    return (await this.page(path)).results as any[];
+  }
+  /**
+   * The project's applications, and how many services the project owner runs now in all
+   * their projects against how many may run at once (running_services; newer Constructor).
+   */
+  private async appList(project: string) {
+    const d = await this.page(this.root(project) + "/applications");
+    const r = d.running_services;
+    return {
+      apps: d.results as any[],
+      running:
+        typeof r?.running === "number" && typeof r?.limit === "number"
+          ? { running: r.running as number, limit: r.limit as number }
+          : undefined,
+    };
+  }
+  /**
+   * Running services in the projects of this project's owner that the key can list, soonest
+   * to stop first. Only for the running-limit report: it reads every such project.
+   */
+  private async ownerRunning(project: any) {
+    const owner = project?.owner?.id;
+    const projects = (await this.rows("/projects")).filter(
+      (p) => p.deployment_enabled && (!owner || p.owner?.id === owner),
+    );
+    const found: NonNullable<Operation["limit"]>["services"] = [];
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(6, projects.length) }, async () => {
+        while (next < projects.length) {
+          const p = projects[next++];
+          let apps: any[] = [];
+          try {
+            apps = await this.apps(p.id);
+          } catch (err) {
+            if (err instanceof ToolError && err.code === "needs_key") throw err;
+            continue;
+          }
+          for (const a of apps)
+            for (const s of a.services ?? [])
+              if (["running", "starting"].includes(s.status)) {
+                const v = publicService(s, p.id, a.id);
+                found.push({
+                  project_id: p.id,
+                  project_name: p.name,
+                  application_id: a.id,
+                  application_name: a.name,
+                  service_name: s.name,
+                  service_id: s.id,
+                  status: s.status,
+                  run_duration: s.run_duration,
+                  expires_at: s.expires_at,
+                  public_url: v.public_url,
+                });
+              }
+        }
+      }),
+    );
+    const at = (s: { expires_at?: string | null }) =>
+      s.expires_at ? Date.parse(s.expires_at) : Infinity;
+    return found.sort((a, b) => at(a) - at(b));
+  }
+  /**
+   * The owner runs as many services as they may: the deployment waits (running_limit) with
+   * what is running and the user's options. It continues on the next get_deployment.
+   */
+  private async holdForLimit(
+    op: Operation,
+    project: any,
+    counts: { running: number; limit: number },
+    needed: string[],
+  ) {
+    const visible = await this.ownerRunning(project).catch((err) => {
+      if (err instanceof ToolError && err.code === "needs_key") throw err;
+      return [];
+    });
+    op.status = "running_limit";
+    op.limit = {
+      running: counts.running,
+      limit: counts.limit,
+      needed,
+      plan: op.plan,
+      services: visible.slice(0, 20),
+      not_visible: Math.max(0, counts.running - visible.length),
+      checked_at: new Date().toISOString(),
+    };
+    op.message = `The owner of this project may run ${counts.limit} service${counts.limit === 1 ? "" : "s"} at a time${op.plan ? ` (${op.plan} account)` : ""}, and ${counts.running} ${counts.running === 1 ? "is" : "are"} running now; this deployment still has to start ${needed.length} (${needed.join(", ")}). It waits; nothing more was changed. Tell the user and offer the options listed; stop nothing the user did not choose.`;
+    await this.store.save(op);
+    return this.view(op);
   }
   private async project(id: string) {
     const p = await this.api.request("GET", this.root(id));
@@ -891,7 +1062,10 @@ export class DeploymentEngine {
     return this.submit("build", buildInput.parse(raw));
   }
   async lifecycle(kind: "start" | "stop", raw: unknown) {
-    return this.submit(kind, lifecycleInput.parse(raw));
+    const input = lifecycleInput.parse(raw);
+    if (kind === "stop" && input.run_duration)
+      bad("run_duration is for start_app; stop_app takes none.");
+    return this.submit(kind, input);
   }
   private async submit(kind: Operation["kind"], input: any) {
     return this.store.exclusive(async () => {
@@ -941,7 +1115,12 @@ export class DeploymentEngine {
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
-      if (op.application_id && ["update", "start", "stop"].includes(kind))
+      // A run-time change alone touches no image or setting: other deployments go on.
+      if (
+        op.application_id &&
+        ["update", "start", "stop"].includes(kind) &&
+        !(kind === "update" && !input.services)
+      )
         op.replaced = await this.supersede(op);
       await this.store.save(op);
       return this.advance(op);
@@ -969,7 +1148,9 @@ export class DeploymentEngine {
         old.id === op.id ||
         old.application_id !== op.application_id ||
         terminal.has(old.status) ||
-        old.pending
+        old.pending ||
+        // Stopping a service to make room is what a deployment waiting for one asked for.
+        (op.kind === "stop" && old.status === "running_limit")
       )
         continue;
       old.status = "superseded";
@@ -1148,6 +1329,10 @@ export class DeploymentEngine {
                   service_id: v.id,
                   service_name: v.name,
                   status: v.status,
+                  ...(v.run_duration ? { run_duration: v.run_duration } : {}),
+                  ...(v.expires_at !== undefined
+                    ? { expires_at: v.expires_at }
+                    : {}),
                   image_id: v.image_id,
                   public_url: v.public_url,
                   volumes: (v.volumes ?? []).map((x: any) => ({
@@ -1191,7 +1376,7 @@ export class DeploymentEngine {
     const input = getInput.parse(raw);
     if (!input.deployment_id) {
       if (!input.project_id) return this.overview();
-      await this.project(input.project_id);
+      const project = await this.project(input.project_id);
       if (input.application_id) {
         const a = await this.app(input.project_id, input.application_id);
         return {
@@ -1202,14 +1387,18 @@ export class DeploymentEngine {
           readiness: "unverified",
         };
       }
-      const [desks, images, applications, hardware] = await Promise.all([
+      const [desks, images, list, hardware] = await Promise.all([
         this.rows(this.root(input.project_id) + "/desks"),
         this.images(input.project_id),
-        this.apps(input.project_id),
+        this.appList(input.project_id),
         this.rows(this.root(input.project_id) + "/hardware-configurations"),
       ]);
+      const applications = list.apps;
+      const plan = planOf(project);
       return {
         project_id: input.project_id,
+        ...(list.running ? { running_services: list.running } : {}),
+        run_time: runTimeView(plan),
         desks: desks.map((d) => ({
           id: d.id,
           name: d.name,
@@ -1224,7 +1413,11 @@ export class DeploymentEngine {
           build_status: i.build_status,
           tag: i.tag,
         })),
-        hardware_options: hardwareOptions(hardware),
+        hardware_options: hardwareOptions(
+          plan === "trial"
+            ? hardware.filter((h) => h.available_for_trial !== false)
+            : hardware,
+        ),
         applications: applications.map((a) => ({
           ...a,
           services: a.services.map((s: any) =>
@@ -1322,6 +1515,55 @@ export class DeploymentEngine {
     } catch (err) {
       if (!(err instanceof ToolError)) throw err;
       if (err.code === "invalid_input") throw err;
+      // Started meanwhile by someone else: the owner runs as many services as they may.
+      if (err.apiCode === 230006 && op.project_id) {
+        const [project, list] = await Promise.all([
+          this.project(op.project_id),
+          this.appList(op.project_id),
+        ]);
+        const app = list.apps.find((a) => a.id === op.application_id);
+        const needed =
+          op.kind === "start"
+            ? (app?.services ?? [])
+                .filter(
+                  (s: any) =>
+                    (!op.input.service_names ||
+                      op.input.service_names.includes(s.name)) &&
+                    !op.started.includes(s.id) &&
+                    !["running", "starting"].includes(s.status),
+                )
+                .map((s: any) => s.name)
+            : (op.input.services ?? [])
+                .map((s: ServiceInput) => s.name)
+                .filter((n: string) => !op.started.includes(n));
+        return this.holdForLimit(
+          op,
+          project,
+          list.running ?? { running: 0, limit: 0 },
+          needed.length ? needed : [op.action?.service ?? "service"],
+        );
+      }
+      // Constructor stops a starting service only once it runs or fails: try again shortly.
+      if (
+        err.apiCode === 230002 &&
+        ["start", "stop"].includes(op.action?.stage ?? "")
+      ) {
+        op.status = "waiting";
+        op.message = `Constructor did not ${op.action!.stage} ${op.action!.service ?? "the service"} in its current state (a starting service can be stopped only once it runs or fails); trying again.`;
+        await this.store.save(op);
+        return this.view(op);
+      }
+      let known = true;
+      if (err.apiCode === 60003)
+        err.message =
+          "GPU hardware is not available on a trial account. Leave hardware out, or ask for a hardware option without a GPU.";
+      else if (
+        err.apiCode === 10001 &&
+        op.action?.stage === "configure" &&
+        err.reason
+      )
+        err.message = `Constructor refused the service settings: ${cleanReason(err.reason)}.`;
+      else known = false;
       op.status =
         err.code === "needs_key"
           ? "needs_key"
@@ -1341,7 +1583,7 @@ export class DeploymentEngine {
         op.failure = op.action ?? {
           stage: op.kind === "build" ? "build" : "deployment",
         };
-        op.message = `${op.failure.stage} failed${op.failure.service ? ` for ${op.failure.service}` : ""}. Please check the logs in Constructor.`;
+        op.message = `${op.failure.stage} failed${op.failure.service ? ` for ${op.failure.service}` : ""}. ${known ? err.message : "Please check the logs in Constructor."}`;
         const id = op.failure.service && op.services[op.failure.service];
         const log = id && (await this.logs?.peek(id, "service", 200));
         if (log) {
@@ -1358,7 +1600,7 @@ export class DeploymentEngine {
               : {}),
             logs_hint: `get_logs with service_id ${id} shows up to 500 lines.`,
           };
-          op.message = `${op.failure.stage} failed for ${op.failure.service}. The last service log lines are in failure.log_tail (get_logs with the service ID shows up to 500).`;
+          op.message = `${op.failure.stage} failed for ${op.failure.service}.${known ? ` ${err.message}` : ""} The last service log lines are in failure.log_tail (get_logs with the service ID shows up to 500).`;
         }
       }
       await this.store.save(op);
@@ -1517,16 +1759,77 @@ export class DeploymentEngine {
     return this.view(op);
   }
   private async advanceLifecycle(op: Operation) {
-    const a = await this.app(op.project_id!, op.application_id!);
+    const list = await this.appList(op.project_id!);
+    const a =
+      one(
+        list.apps.filter((x) => x.id === op.application_id),
+        "Ambiguous application ID.",
+      ) ??
+      bad("Application does not belong to this project or does not exist.");
     const requested =
       op.input.service_names ?? a.services.map((s: any) => s.name);
     for (const name of requested)
       if (!a.services.some((s: any) => s.name === name))
         bad(`Service ${name} does not exist in this application.`);
+    const targets = a.services.filter((s: any) => requested.includes(s.name));
     const done = op.kind === "start" ? op.started : op.stopped;
-    for (const s of a.services.filter((s: any) => requested.includes(s.name))) {
+    if (op.kind === "start") {
+      const project = await this.project(op.project_id!);
+      op.plan = planOf(project);
+      const duration = op.input.run_duration;
+      if (duration)
+        checkDurations(
+          op.plan,
+          targets.map((s: any) => ({
+            name: s.name,
+            run_duration: duration,
+            current: s.run_duration,
+          })),
+        );
+      // Before the first start: is there room under the owner's limit for all of them?
+      const needed = targets
+        .filter(
+          (s: any) =>
+            !done.includes(s.id) && !["running", "starting"].includes(s.status),
+        )
+        .map((s: any) => s.name);
+      if (
+        list.running &&
+        !done.length &&
+        needed.length &&
+        list.running.running + needed.length > list.running.limit
+      )
+        return this.holdForLimit(op, project, list.running, needed);
+      delete op.limit;
+      // The run time first: a running service keeps running, its stop time is recounted.
+      if (duration)
+        for (const s of targets) {
+          if (op.applied.includes(s.id)) continue;
+          if (s.run_duration === duration) {
+            op.applied.push(s.id);
+            continue;
+          }
+          op.action = { stage: "configure", service: s.name };
+          await this.mutate(
+            op,
+            "PATCH",
+            `/applications/${e(a.id)}/services/${e(s.id)}`,
+            { run_duration: duration },
+            () => {
+              op.applied.push(s.id);
+              op.status = "applying";
+            },
+          );
+          return this.view(op);
+        }
+    }
+    for (const s of targets) {
       if (done.includes(s.id)) continue;
-      if (op.kind === "start" && s.status === "stopping") {
+      if (
+        (op.kind === "start" && s.status === "stopping") ||
+        (op.kind === "stop" && s.status === "starting")
+      ) {
+        // Constructor refuses both until the service settles.
         op.status = "waiting";
         await this.store.save(op);
         return this.view(op);
@@ -1573,7 +1876,7 @@ export class DeploymentEngine {
         "not_ready",
         "Project is not active yet; retry later.",
       );
-    const applications = await this.apps(op.project_id);
+    const { apps: applications, running } = await this.appList(op.project_id);
     let app = op.application_id
       ? one(
           applications.filter((a) => a.id === op.application_id),
@@ -1586,6 +1889,9 @@ export class DeploymentEngine {
       bad(
         "Application name already exists. Use update_app with its application ID.",
       );
+    op.plan = planOf(project);
+    // update_app with run_duration and no services: the run time of the whole application.
+    if (!input.services) return this.advanceRunTime(op, app);
     const services: ServiceInput[] = ordered(
       input.services,
       app?.services ?? [],
@@ -1613,17 +1919,36 @@ export class DeploymentEngine {
         bad("Service name is already used.");
       return old;
     };
-    /** Requested minimums pick the smallest fitting option; otherwise keep the current or use the default. */
+    // A trial owner can choose only the options marked for trial.
+    const choices =
+      op.plan === "trial"
+        ? hardware.filter((h) => h.available_for_trial !== false)
+        : hardware;
+    const projectDefault = choices.find(
+      (h) => h.id === project.default_hardware_configuration_id && usable(h),
+    );
+    /** Requested minimums pick the smallest fitting option; otherwise keep the current, or use the project's default, or the smallest. */
     const hardwareFor = (s: ServiceInput, old: any) => {
       if (!s.hardware)
-        return old?.hardware_configuration_id ?? fitting(hardware, {})?.id;
-      const hw = fitting(hardware, s.hardware);
+        return (
+          old?.hardware_configuration_id ??
+          projectDefault?.id ??
+          fitting(choices, {})?.id
+        );
+      const hw = fitting(choices, s.hardware);
       if (!hw)
         bad(
-          `No available hardware meets ${JSON.stringify(s.hardware)} for ${s.name}. Options: ${JSON.stringify(hardwareOptions(hardware))}.`,
+          `No available hardware meets ${JSON.stringify(s.hardware)} for ${s.name}${op.plan === "trial" ? " on a trial account" : ""}. Options: ${JSON.stringify(hardwareOptions(choices))}.`,
         );
       return hw.id;
     };
+    /** Only the run time of an existing service changes: no restart, no rebuild. */
+    const runTimeOnly = (s: ServiceInput, old: any) =>
+      !!old &&
+      !!(s.run_duration ?? input.run_duration) &&
+      Object.keys(s).every((k) =>
+        ["name", "service_id", "run_duration"].includes(k),
+      );
     const resolvedIds = new Set<string>();
     for (const s of services) {
       const old = existing(s);
@@ -1652,6 +1977,14 @@ export class DeploymentEngine {
         }
       }
     }
+    checkDurations(
+      op.plan,
+      services.map((s) => ({
+        name: s.name,
+        run_duration: s.run_duration ?? input.run_duration,
+        current: existing(s)?.run_duration,
+      })),
+    );
     // Removing or changing an existing volume wipes its data: ask the user once for the whole list.
     const wiped: string[] = [];
     for (const s of services) {
@@ -1678,6 +2011,27 @@ export class DeploymentEngine {
       await this.store.save(op);
       return this.view(op);
     }
+    // Before building: is there room under the owner's running-services limit for every
+    // service this deployment starts? Checked until it first changes a service.
+    if (
+      running &&
+      !op.applied.length &&
+      !op.stopped.length &&
+      !op.started.length
+    ) {
+      const needed = services
+        .filter((s) => {
+          const old = existing(s);
+          return (
+            !runTimeOnly(s, old) &&
+            !(old && ["running", "starting"].includes(old.status))
+          );
+        })
+        .map((s) => s.name);
+      if (needed.length && running.running + needed.length > running.limit)
+        return this.holdForLimit(op, project, running, needed);
+    }
+    delete op.limit;
     if (!project.deployment_enabled) {
       await this.enableDeployment(op, op.project_id);
       return this.view(op);
@@ -1793,12 +2147,29 @@ export class DeploymentEngine {
       let old = existing(s);
       if (old) op.services[s.name] = old.id;
       const serviceId = op.services[s.name] ?? old?.id;
+      if (runTimeOnly(s, old)) {
+        if (op.applied.includes(s.name)) continue;
+        await this.mutate(
+          op,
+          "PATCH",
+          `/applications/${e(app.id)}/services/${e(old.id)}`,
+          { run_duration: s.run_duration ?? input.run_duration },
+          () => {
+            op.applied.push(s.name);
+            op.status = "configuring";
+          },
+        );
+        return this.view(op);
+      }
       if (!op.applied.includes(s.name)) {
-        if (
-          old &&
-          ["running", "starting"].includes(old.status) &&
-          !op.stopped.includes(old.id)
-        ) {
+        // Constructor stops a starting service only once it runs or fails.
+        if (old && old.status === "starting" && !op.stopped.includes(old.id)) {
+          op.status = "waiting";
+          op.message = `Waiting for ${s.name} to finish starting before it is updated (Constructor stops a service only once it runs or fails).`;
+          await this.store.save(op);
+          return this.view(op);
+        }
+        if (old && old.status === "running" && !op.stopped.includes(old.id)) {
           await this.mutate(
             op,
             "POST",
@@ -1850,12 +2221,48 @@ export class DeploymentEngine {
         return this.view(op);
       }
     }
+    // Only run times changed: nothing was restarted.
+    if (!services.some((s) => op.started.includes(s.name))) {
+      op.status = "updated";
+      op.message = `Run time set: ${services.map((s) => `${s.name} ${s.run_duration ?? input.run_duration}`).join(", ")}. Nothing was rebuilt or restarted; a running service keeps running and stops when the new run time, counted from its last start, ends.`;
+      await this.store.save(op);
+      return this.view(op);
+    }
     if (!(await this.ready(op, app.id))) {
       op.status = "verifying";
       await this.store.save(op);
       return this.view(op);
     }
     op.status = "started";
+    await this.store.save(op);
+    return this.view(op);
+  }
+  /** update_app with run_duration and no services: one request for the whole application. */
+  private async advanceRunTime(op: Operation, app: any) {
+    const value = op.input.run_duration;
+    checkDurations(
+      op.plan,
+      (app.services ?? []).map((s: any) => ({
+        name: s.name,
+        run_duration: value,
+        current: s.run_duration,
+      })),
+    );
+    if (!op.applied.includes("*")) {
+      await this.mutate(
+        op,
+        "PATCH",
+        `/applications/${e(app.id)}/services`,
+        { run_duration: value },
+        () => {
+          op.applied.push("*");
+          op.status = "configuring";
+        },
+      );
+      return this.view(op);
+    }
+    op.status = "updated";
+    op.message = `Run time of every service of ${app.name ?? app.id} set to ${value}. Nothing was rebuilt or restarted; ${value === "unlimited" ? "running services now run until stopped" : `a running service stops ${value} after its last start`}.`;
     await this.store.save(op);
     return this.view(op);
   }
@@ -1904,6 +2311,8 @@ export class DeploymentEngine {
         value,
       });
     }
+    // Left out, a new service gets Constructor's default and an existing one keeps its own.
+    const runDuration = s.run_duration ?? op.input.run_duration;
     return {
       name: s.name,
       image_id: op.images[s.name] ?? s.image_id ?? old?.image_id,
@@ -1911,6 +2320,7 @@ export class DeploymentEngine {
       ports,
       volumes,
       environment_variables: [...env.values()],
+      ...(runDuration ? { run_duration: runDuration } : {}),
     };
   }
   /** readiness: http_ok / not_responding / no_public_url once checked, else unverified. */
@@ -2028,6 +2438,12 @@ export class DeploymentEngine {
       ...(op.attempts ? { build_attempts: op.attempts } : {}),
       replaced: op.replaced,
       volumes_to_wipe: op.volumes_to_wipe,
+      ...(op.kind !== "build" && op.kind !== "stop"
+        ? { run_time: runTimeView(op.plan) }
+        : {}),
+      ...(op.status === "running_limit" && op.limit
+        ? { running_limit: { ...op.limit, options: limitOptions(op) } }
+        : {}),
       ...this.readinessView(op),
       ...(op.status === "needs_upload"
         ? {
@@ -2052,7 +2468,9 @@ export class DeploymentEngine {
               ? `${this.api.keyHelp("Constructor rejected the access key, or none is set.")} Then call get_deployment with this deployment_id.`
               : op.status === "needs_upload"
                 ? "Upload files with sync_files, then call get_deployment with files_uploaded=true."
-                : "Execution continues automatically in the MCP. Keep calling get_deployment with wait_seconds=45 until it is finished, then tell the user the result; do not orchestrate individual steps.",
+                : op.status === "running_limit"
+                  ? RUNNING_LIMIT_NEXT
+                  : "Execution continues automatically in the MCP. Keep calling get_deployment with wait_seconds=45 until it is finished, then tell the user the result; do not orchestrate individual steps.",
     };
     if (cache) {
       op.result = result;

@@ -224,3 +224,11 @@ export function duration(seconds: number) {
   if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
+
+/** "2026-12-09 18:40 UTC": a moment an agent can repeat to the user. */
+export function clock(iso: string) {
+  const d = new Date(iso);
+  return isNaN(+d)
+    ? iso
+    : `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}

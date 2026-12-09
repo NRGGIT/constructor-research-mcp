@@ -21,7 +21,7 @@ import { FileManager } from "./files.js";
 import { LogFollower } from "./logs.js";
 import { deployment } from "./text.js";
 
-const ok = new Set(["started", "stopped", "built"]);
+const ok = new Set(["started", "stopped", "built", "updated"]);
 const ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 export const EXIT = {
   done: 0,

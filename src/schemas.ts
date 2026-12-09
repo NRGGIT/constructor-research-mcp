@@ -7,6 +7,24 @@ const serviceName = z
     /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/,
     "Use a lowercase DNS label (letters, numbers, hyphens; max 63 characters).",
   );
+/** How long a service runs after each start before Constructor stops it. */
+export const RUN_DURATIONS = [
+  "2h",
+  "6h",
+  "12h",
+  "24h",
+  "3d",
+  "unlimited",
+] as const;
+/** What a trial owner may choose; others may choose any of RUN_DURATIONS. */
+export const TRIAL_DURATIONS: readonly string[] = ["2h", "6h", "12h"];
+/** Constructor's run time for a new service that names none. */
+export const DEFAULT_DURATION = "6h";
+export const runDuration = z
+  .enum(RUN_DURATIONS)
+  .describe(
+    "How long the service runs after each start; then Constructor stops it (start_app starts it again). New services get 6h when this is left out; existing services keep theirs. A trial owner can choose only 2h, 6h or 12h; other owners also 24h, 3d or unlimited. Set it when the user said how long the app should stay up; otherwise leave it out and tell the user when the app stops and which longer run times their plan allows.",
+  );
 const storage = z
   .number()
   .int()
@@ -192,6 +210,7 @@ export const serviceInput = z
         "Plain strings, or {service, port[, scheme]} to point at another service of the same app; never localhost.",
       ),
     depends_on: z.array(serviceName).optional(),
+    run_duration: runDuration.optional(),
   })
   .refine(
     (s) => [s.image_id, s.image, s.build].filter(Boolean).length <= 1,
@@ -230,6 +249,11 @@ const deploymentShape = {
     .describe(
       "Set only after the user approved losing the data in the volumes listed by a previous confirm_required response.",
     ),
+  run_duration: runDuration
+    .optional()
+    .describe(
+      "Run time for every service of this request without its own run_duration (see services[].run_duration). In update_app without services: sets the run time of the whole application with no rebuild and no restart; running services keep running and their stop time is counted from their last start.",
+    ),
   request_id: requestId,
   wait_seconds: wait,
   deployment_id: z.string().uuid().optional(),
@@ -243,13 +267,20 @@ export const deployInput = z
 export const updateInput = z
   .strictObject({ ...deploymentShape, application_id: id.optional() })
   .refine(
-    (x) => !!x.deployment_id || (!!x.application_id && !!x.services),
-    "update_app needs application_id and services (or deployment_id to resume). Get the IDs with get_deployment: with no arguments it lists every application with its project_id, application_id and service IDs. Pass project_id or desk_url too; without them the MCP looks the project up from application_id.",
+    (x) =>
+      !!x.deployment_id ||
+      (!!x.application_id && (!!x.services || !!x.run_duration)),
+    "update_app needs application_id and services, or application_id and run_duration to change only the run time (or deployment_id to resume). Get the IDs with get_deployment: with no arguments it lists every application with its project_id, application_id and service IDs. Pass project_id or desk_url too; without them the MCP looks the project up from application_id.",
   );
 export const lifecycleInput = z.strictObject({
   project_id: id,
   application_id: id,
   service_names: z.array(serviceName).min(1).optional(),
+  run_duration: runDuration
+    .optional()
+    .describe(
+      "start_app only: set this run time on the services, then start them. A service already running keeps running; its stop time is counted from its last start with the new run time. Trial owners: 2h, 6h or 12h.",
+    ),
   wait_seconds: wait,
 });
 export const getInput = z

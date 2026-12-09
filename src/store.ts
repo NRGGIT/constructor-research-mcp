@@ -48,6 +48,10 @@ export interface Operation {
     /** Services that printed nothing since they started, once the window ran out. */
     silent?: string[];
   };
+  /** The project owner's plan, from the project's owner.status: trial, or paid (normal). */
+  plan?: "trial" | "paid";
+  /** Set while the deployment waits for a free place under the owner's running-services limit. */
+  limit?: RunningLimit;
   /** Earlier deployments of the same application this one replaced. */
   replaced?: { deployment_id: string; services_not_included: string[] }[];
   submission_key?: string;
@@ -75,6 +79,31 @@ export interface Operation {
     /** How to read the whole kept log. */
     logs_hint?: string;
   };
+}
+/** Why a deployment cannot start its services now, and what the user can do. */
+export interface RunningLimit {
+  /** Services of the project owner running now (all their projects), and how many may run. */
+  running: number;
+  limit: number;
+  /** Services this deployment still has to start. */
+  needed: string[];
+  plan?: "trial" | "paid";
+  /** Running services the key can see in the owner's projects, soonest to stop first. */
+  services: {
+    project_id: string;
+    project_name?: string;
+    application_id: string;
+    application_name?: string;
+    service_name: string;
+    service_id: string;
+    status: string;
+    run_duration?: string;
+    expires_at?: string | null;
+    public_url?: string | null;
+  }[];
+  /** Running services the key cannot see (other projects of the owner). */
+  not_visible: number;
+  checked_at: string;
 }
 /** One build of a service within an operation. */
 export interface BuildAttempt {

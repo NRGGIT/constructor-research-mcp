@@ -130,6 +130,13 @@ Roughly in this order; each step is idempotent and skipped when already done:
    off (only the owner may: `deployment_disabled` otherwise); the application is created.
 2. **Confirm volumes** — removing or changing a volume wipes its data, so the operation stops
    as `confirm_required` until the agent repeats the call with `confirm_volume_wipe=true`.
+   Run times are checked against the owner's plan here too (`checkDurations`: a trial owner,
+   `owner.status: trial` on the project, may choose only 2h, 6h or 12h).
+   **Running limit** — until the operation first changes a service, the services it has to
+   start (new or stopped; not run-time-only ones, not running ones it restarts) are counted
+   against `running_services` from the application list (`appList`). If they do not fit,
+   `holdForLimit` lists the owner's running services the key can see (`ownerRunning`: every
+   deployment-enabled project with the same owner) and pauses as `running_limit`.
 3. **Sources** — services with `build` need a desk (the given one, the project's only one, or
    a new `<app>-source` desk). Local folders are uploaded (`sync`), or the operation pauses as
    `needs_upload` until the agent syncs and sets `files_uploaded=true`. Each Dockerfile is
@@ -140,7 +147,12 @@ Roughly in this order; each step is idempotent and skipped when already done:
    MCP polls `build_status`, follows the build log, and retries a failed build once (the
    platform briefly reports `error` while it retries, so an error counts on the second
    sighting).
-5. **Configure** — services are created or patched in dependency order. References between
+5. **Configure** — services are created or patched in dependency order. A service given with
+   only `name` and `run_duration` gets a PATCH with just that and is neither stopped nor
+   started (`runTimeOnly`); when nothing was started the status is `updated`. A running
+   service is stopped before its PATCH; a `starting` one is waited for (Constructor refuses
+   to stop it, error 230002). `run_duration` goes into the body only when given, so an
+   existing service keeps its own. References between
    services (`{"service": "api", "port": 3000}`) are resolved to internal addresses
    (`svc-<name>.app-<id>.svc.cluster.local:<port>`) or public URLs.
 6. **Start** — services are started; their logs are followed from the start.
@@ -150,15 +162,24 @@ Roughly in this order; each step is idempotent and skipped when already done:
 8. **Started** — the final status, with public URLs.
 
 Builds (`build_image`) and `start_app` / `stop_app` have their own shorter sequences
-(`advanceBuild`, `advanceLifecycle`).
+(`advanceBuild`, `advanceLifecycle`). `advanceLifecycle` for a start checks the running limit
+before its first start and, with `run_duration`, PATCHes each service before starting it; a
+stop waits for a `starting` service. `update_app` with `run_duration` and no services is
+`advanceRunTime`: one `PATCH /applications/{id}/services`, then `updated`; it supersedes
+nothing.
+
+A start refused with error 230006 (the limit, reached meanwhile) is turned into the same
+`running_limit` pause in `advance`; 230002 on a start or stop becomes `waiting` and is tried
+again. A `stop_app` does not supersede a deployment paused as `running_limit`, because
+stopping a service is one of the options that pause offers.
 
 ### 5. Statuses
 
-| Kind                                  | Statuses                                                                                          |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| In progress                           | `preparing`, `building`, `configuring`, `starting`, `waiting`, `verifying`                        |
-| Paused, waiting for the user or agent | `needs_key`, `needs_upload`                                                                       |
-| Final                                 | `started`, `stopped`, `built`, `failed`, `confirm_required`, `needs_reconciliation`, `superseded` |
+| Kind                                  | Statuses                                                                                                     |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| In progress                           | `preparing`, `building`, `configuring`, `starting`, `waiting`, `verifying`                                   |
+| Paused, waiting for the user or agent | `needs_key`, `needs_upload`, `running_limit`                                                                 |
+| Final                                 | `started`, `stopped`, `built`, `updated`, `failed`, `confirm_required`, `needs_reconciliation`, `superseded` |
 
 A failed operation carries `failure`: the `stage` and `service` that failed, the Dockerfile,
 `log_tail` (the last log lines) and `diagnostics` (error blocks from the whole kept log) when
@@ -170,7 +191,13 @@ A confirmed build error (`buildError`, seen twice for the same image) first wait
 `transient` and `unknown` get the one rebuild under a new name, as before. Each attempt is
 recorded in `op.attempts` (`build_attempts` in results) with its cause and what followed.
 
-`view` adds what an agent needs to judge the outcome: `elapsed_seconds` from the operation's
+`view` adds `run_time` (owner plan, allowed values, what to tell the user) and, while paused,
+`running_limit` with `options` (`limitOptions`). `text.ts: runTime` turns each service's
+`run_duration` / `expires_at` into "stops by itself at …" or "its run time ended at …".
+`get_deployment` on a paused `running_limit` deployment checks again at once, like
+`needs_key`.
+
+`view` also adds what an agent needs to judge the outcome: `elapsed_seconds` from the operation's
 `created_at`, per build the image name, log coverage and step durations (`buildViews`), and per
 service `attempted_image_id` / `runs_attempted_image`, because a running service after a failed
 build still runs the old image.
