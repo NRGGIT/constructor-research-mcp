@@ -82,7 +82,7 @@ export const TOPICS = {
     "Stop nothing the user did not choose, even services that look idle: they may belong to the user or to other agents.",
     "With a user: tell them what is running and offer the options. Without one (a background thread or a job): report it to whoever started you and wait.",
     "To wait for a free place, call get_deployment with the deployment_id and wait_seconds=45 (it re-checks while it waits), or run the wait command (exit 5: still waiting for a place). The deployment continues where it stopped.",
-    "stop_app with deployment_id stops the services that deployment started when they are no longer needed.",
+    "stop_app with deployment_id cancels a deployment that is still waiting or building (nothing resumes it later) and stops the services it started. A paused deployment continues only when someone checks it by its ID.",
   ],
   waiting: [
     "Every deploy, update, build, start and stop runs in the background in the MCP.",

@@ -24,8 +24,8 @@ Three programs ship in the package (`package.json` → `bin`):
 | `constructor-research-set-key` | `src/set-key.ts` | Reads the access key hidden from the terminal, checks it, saves it.                      |
 
 Several of these can run at once on one machine (one MCP per agent window, plus wait
-commands). They share nothing in memory. They share **the state directory** on disk, and a
-lock file in it. That is the whole coordination model.
+commands). They share nothing in memory. They share **the state directory** on disk, with
+one lock file per deployment and one short global lock. That is the whole coordination model.
 
 ## Module map
 
@@ -41,7 +41,7 @@ lock file in it. That is the whole coordination model.
 | `server.ts`               | Registers the fifteen tools (with the core instructions from `guide.ts`), desk defaults, external-image registration before a deployment.                                |
 | `runtime.ts`              | `DeploymentRuntime`: runs operations in the background and answers "wait up to N seconds".                                                                               |
 | `deployment.ts`           | `DeploymentEngine`: the deployment logic itself — one `advance` step at a time.                                                                                          |
-| `store.ts`                | `StateStore`: saved operations (one JSON file each), heartbeats, the cross-process lock.                                                                                 |
+| `store.ts`                | `StateStore`: saved operations (one JSON file each), heartbeats, the per-deployment and global locks.                                                                    |
 | `files.ts`                | `FileManager`: the desk disk over WebDAV — list, upload (sync), move, delete — and Dockerfile checks (lint, preflight).                                                  |
 | `logs.ts`                 | `LogFollower`: follows live build and service logs and keeps the last lines on disk, masked (`redact`).                                                                  |
 | `diagnose.ts`             | Reads kept log lines: error excerpts (`diagnostics`), failure cause (`classify`: compile, transient, memory, image_name, unknown), build steps with durations, `redact`. |
@@ -102,19 +102,28 @@ lock file in it. That is the whole coordination model.
 
 ### 2. Submit (`runtime.ts` → `deployment.ts: submit`)
 
-Under the store lock, the engine creates an **operation**: a JSON file
+Under the global lock, held only for this, the engine creates an **operation**: a JSON file
 `<state dir>/<uuid>.json` holding the input, the status, and the IDs of everything it
 creates (`desks`, `images`, `services`, `application_id`). The ID comes from `request_id`
 when the agent gives one, so the same request twice is the same operation; reusing a
 `request_id` with different arguments is refused.
 
 An `update`, `start` or `stop` of an application first **supersedes** unfinished operations
-of the same application, so an older one cannot apply its images after the newer one.
+of the same application, so an older one cannot apply its images after the newer one. Each
+is ended under its own lock (`engine.end`), after any step of it in progress. The first step
+of the new operation runs after the global lock is released, under the operation's lock.
+
+A `stop_app` with `deployment_id` of an unfinished operation **cancels** it the same way
+(status `cancelled`, final; a resume with `deployment_id` is refused) and then stops the
+services it started, if any. Nothing is deleted.
 
 ### 3. Execute in the background (`runtime.ts: run`)
 
-The runtime calls `engine.get(resume)` in a loop. Each call takes the lock, loads the
-operation, performs **one step** (`advance`), saves, and releases the lock. Between steps
+The runtime calls `engine.get(resume)` in a loop. Each call takes **that operation's** lock
+(`<uuid>.lock`), loads the operation, performs **one step** (`advance`), saves, and releases
+the lock. If another process holds it mid-step, the call returns the operation's view instead
+of `busy` (`engine.drive`): that process carries it on. Reads (`resume=false`) take no lock;
+every save is one rename. Between steps
 that only wait (a build running), it sleeps 5 s. It writes a heartbeat file
 (`<uuid>.alive`) so other processes can tell the operation is being worked on. One hour is
 the limit.
@@ -224,7 +233,7 @@ One tool, `delete_resources`, covers applications, services and images, so the a
 list stays short. It reads the project's applications and images, builds the list of what
 would go (with public URLs and volumes), and returns it unless `confirm` is true. On
 confirm it first marks unfinished operations of the affected applications `superseded`
-under the store lock (their background loops stop at the next step), then deletes
+(under the global lock, each under its own lock as well), then deletes
 services, applications and images in that order through `DELETE /services/{id}`,
 `/applications/{id}` and `/images/{id}`. An image used by a service that stays is never
 deleted. Deletes are not recorded as operations: each one is a single request, and an item
@@ -238,11 +247,18 @@ already gone (404, or 421 "not found") counts as done.
   creating a second copy. The agent then inspects Constructor and starts a new request
   using the existing IDs.
 - **Atomic saves.** Each save writes a temp file and renames it over the old one.
-- **One lock for all processes.** `<state dir>/.lock` is created exclusively. A call waits
-  up to 15 s for it, then answers `busy` ("repeat the same call"). A lock left by a process
-  that no longer exists is broken safely.
-- **Recovery on start.** A starting MCP resumes every unfinished operation it finds
-  (`runtime.recover`). The wait command does the same for an operation nobody has advanced
+- **A lock per deployment, and a short global one.** `<state dir>/<uuid>.lock` guards one
+  operation's steps (a step holds it for up to 20 s; a call that changes the operation waits
+  up to 25 s, a read only 250 ms and then shows the view). `<state dir>/.lock` guards only
+  what looks at several operations: submitting one and superseding others, deletes, the
+  project ledger; a call waits up to 15 s, then answers `busy`. The order is always global,
+  then per deployment, never the reverse. A lock left by a process that no longer exists is
+  broken safely. Before 0.8 one lock covered every step of every deployment, and parallel
+  agents got 91 `busy` refusals in a day (15–16 Dec 2026).
+- **Recovery on start.** A starting MCP resumes the unfinished operations of the last two
+  hours that are not paused (`runtime.recover`). Paused ones (`needs_key`, `needs_upload`,
+  `running_limit`) may belong to another session; they continue only when someone checks
+  them by ID. The wait command continues an operation named by ID that nobody has advanced
   for a minute — so a deployment continues even if the agent window that started it closed.
 - **Operations are bound to a Constructor.** Each saved operation records its endpoint;
   another Constructor's operation is refused (`endpoint_mismatch`).
@@ -257,6 +273,9 @@ So the MCP keeps them:
 
 - It follows every build it starts until the build ends, and every service it starts or
   shows for two hours after that (or after the last `get_logs`).
+- A stream that sends nothing for `idleMs` (builds 90 s, services 5 min) is reopened; the
+  replay is de-duplicated by timestamp. A live build log quiet for `quietMs` (2 min) is
+  reported as quiet or stalled in `get_logs` and in the deployment text.
 - It keeps the last **2000 lines** of each in `<state dir>/logs/<build|service>-<id>.json`,
   saved every few seconds. Other MCP processes, the wait command and a restarted agent read
   the same files.

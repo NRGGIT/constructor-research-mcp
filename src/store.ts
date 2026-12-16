@@ -54,6 +54,8 @@ export interface Operation {
   plan?: "trial" | "paid";
   /** Set while the deployment waits for a free place under the owner's running-services limit. */
   limit?: RunningLimit;
+  /** A deployment this stop cancelled before stopping its services. */
+  cancelled?: string;
   /** Earlier deployments of the same application this one replaced. */
   replaced?: { deployment_id: string; services_not_included: string[] }[];
   submission_key?: string;
@@ -120,11 +122,13 @@ export interface BuildAttempt {
 export class StateStore {
   constructor(readonly config: Config) {}
   /**
-   * How long a call waits for the lock. Every MCP process on this machine shares it, and
-   * a deployment step holds it for its API calls (seconds), so failing at once made other
-   * harnesses' calls "busy" about half the time while anything was deploying.
+   * How long a call waits for the global lock. It guards only short sections that look at
+   * several deployments (submitting one and ending the ones it replaces, deletes, the
+   * project ledger); a deployment's own steps hold that deployment's lock instead.
    */
   lockWaitMs = 15000;
+  /** How long a call waits for one deployment's lock: a step holds it for up to 20 s. */
+  opLockWaitMs = 25000;
   /** The Constructor API saved operations belong to; follows a key saved for another host. */
   get endpoint() {
     return this.config.baseUrl + this.config.apiPath;
@@ -213,6 +217,30 @@ export class StateStore {
       flag: "wx",
     });
     await rename(tmp, target);
+  }
+  /**
+   * Runs `fn` while holding one deployment's lock, so only one process advances it at a time.
+   * Reads need no lock: every save replaces the file in one rename. Taken inside the global
+   * lock, never the other way round.
+   */
+  async locked<T>(
+    id: string,
+    fn: () => Promise<T>,
+    waitMs = this.opLockWaitMs,
+  ): Promise<T> {
+    if (!/^[0-9a-f-]{36}$/i.test(id))
+      throw new ToolError("invalid_input", "Invalid deployment ID.");
+    await this.init();
+    return withLock(
+      join(this.config.stateDir, `${id}.lock`),
+      fn,
+      waitMs,
+      () =>
+        new ToolError(
+          "busy",
+          `Another process is advancing deployment ${id}. Repeat the same call.`,
+        ),
+    );
   }
   async exclusive<T>(fn: () => Promise<T>): Promise<T> {
     await this.init();

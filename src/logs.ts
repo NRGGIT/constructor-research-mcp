@@ -109,8 +109,17 @@ export class LogFollower {
   private readonly controller = new AbortController();
   /** Backoff between reconnects; tests shorten it. */
   retryMs = [1000, 2000, 5000, 10000, 20000];
-  /** Reopen a stream that sent nothing for this long (a silent proxy timeout). */
-  idleMs = 5 * 60 * 1000;
+  /**
+   * Reopen a stream that sent nothing for this long: a stalled connection or a silent proxy
+   * timeout. Builds are reopened sooner: a build log seen stuck at its first step for minutes
+   * was a stalled stream, and a reconnect replays the log, so nothing is lost.
+   */
+  idleMs: Record<LogKind, number> = {
+    build: 90 * 1000,
+    service: 5 * 60 * 1000,
+  };
+  /** A live build log with no new line for this long is reported as quiet or stalled. */
+  quietMs = 2 * 60 * 1000;
   /** How long to follow after the last interest: builds until they end, services briefly. */
   followMs: Record<LogKind, number> = {
     build: 2 * 60 * 60 * 1000,
@@ -244,7 +253,10 @@ export class LogFollower {
             : "The build is no longer running; these are the last lines it wrote."
           : service
             ? "Following the log of the service's current container. No lines can mean the container keeps restarting (crash loop) or has printed nothing yet."
-            : undefined);
+            : log.received &&
+                Date.now() - Date.parse(log.received) >= this.quietMs
+              ? `No new line for ${Math.round((Date.now() - Date.parse(log.received)) / 60000)} min. The build is still running: a long step may print nothing, or the log stream stalled; the MCP reconnects to it every ${Math.round(this.idleMs.build / 1000)} s.`
+              : undefined);
     // Every connection replays the current container from its start, so only a container
     // that started and stopped while nobody followed is lost: Constructor keeps no old logs.
     const gaps =
@@ -291,7 +303,7 @@ export class LogFollower {
       let idle: NodeJS.Timeout | undefined;
       const watch = () => {
         clearTimeout(idle);
-        idle = setTimeout(stop, this.idleMs);
+        idle = setTimeout(stop, this.idleMs[log.kind]);
       };
       try {
         watch();

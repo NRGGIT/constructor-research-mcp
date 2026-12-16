@@ -33,6 +33,21 @@ const SKIP = [
   ".env",
 ];
 const LIST_LIMIT = 200;
+/**
+ * Marks a disk folder the MCP created for a deployment's build.local_path. A later deployment
+ * from the same local folder replaces changed files there without asking: the folder is the
+ * MCP's mirror of that local folder, not the user's files.
+ */
+export const OWNER_MARK = ".constructor-research-mcp";
+/** A repeat call within this time reuses the disk listing of the call before. */
+const LISTING_MS = 2 * 60 * 1000;
+/** The marker's content: names the local folder by a hash, never by its path. */
+const ownerMark = (local: string) =>
+  JSON.stringify({
+    owner: "constructor-research-mcp",
+    local: createHash("sha256").update(local).digest("hex"),
+  }) + "\n";
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
 interface Entry {
   path: string;
@@ -133,6 +148,13 @@ export class FileManager {
   private verified = new Map<
     string,
     { sha256: string; size: number; modified?: string }
+  >();
+  /** Files this process wrote that did not land intact: the next sync replaces them. */
+  private unfinished = new Set<string>();
+  /** The disk listing of the last sync that returned in_progress, per desk, folder and source. */
+  private listings = new Map<
+    string,
+    { at: number; remote: Map<string, Entry>; missing: Set<string> }
   >();
   constructor(
     readonly api: PlatformApi,
@@ -454,7 +476,11 @@ export class FileManager {
     };
   }
 
-  async sync(raw: unknown) {
+  /**
+   * Uploads new and changed files. `owned`: a deployment's build.local_path, whose disk folder
+   * the MCP created and marks; changed files there are replaced without asking.
+   */
+  async sync(raw: unknown, { owned: mirror = false } = {}) {
     const i = syncFilesInput.parse(raw);
     this.notHere(i.desk_id);
     const begun = Date.now();
@@ -517,10 +543,17 @@ export class FileManager {
     });
 
     // Remote side: list only folders that mirror local ones; children of missing folders are missing too.
-    const remote = new Map<string, Entry>();
-    const missing = new Set<string>();
+    // A repeat of an unfinished call reuses its listing, updated with what it uploaded.
+    const listingKey = `${desk}|${dest.join("/")}|${i.local_path}`;
+    const cached = this.listings.get(listingKey);
+    this.listings.delete(listingKey);
+    const reuse = !!cached && Date.now() - cached.at < LISTING_MS;
+    const remote = reuse ? cached!.remote : new Map<string, Entry>();
+    const missing = reuse ? cached!.missing : new Set<string>();
     const full = (rel: string) => [...dest, ...segs(rel)].join("/");
-    for (const dir of dirs.sort((a, b) => segs(a).length - segs(b).length)) {
+    for (const dir of reuse
+      ? []
+      : dirs.sort((a, b) => segs(a).length - segs(b).length)) {
       const target = full(dir);
       const parent = segs(target).slice(0, -1).join("/");
       if (target && missing.has(parent)) {
@@ -558,6 +591,19 @@ export class FileManager {
       segs(p).some(
         (_, n, a) => remote.get(a.slice(0, n + 1).join("/"))?.type === "file",
       );
+    // A folder the MCP creates now for a deployment, or marked by it for this local folder.
+    const markPath = full(OWNER_MARK);
+    const mark = ownerMark(i.local_path);
+    let owned = false;
+    if (mirror && dest.length) {
+      const e = remote.get(markPath);
+      owned =
+        missing.has(dest.join("/")) ||
+        (e?.type === "file" &&
+          e.size === Buffer.byteLength(mark) &&
+          (await this.checksum(desk, markPath, e.size).catch(() => null)) ===
+            sha(mark));
+    }
 
     const fresh: Local[] = [];
     const changed: Local[] = [];
@@ -630,10 +676,14 @@ export class FileManager {
         message: `${summary}. Nothing was uploaded (dry run).`,
         ...plan,
       };
-    if (changed.length && !i.confirm)
+    // Files this process failed to write intact are its own: replaced without asking.
+    const others = changed.filter(
+      (f) => !this.unfinished.has(`${desk}|${full(f.rel)}`),
+    );
+    if (others.length && !i.confirm && !owned)
       return {
         status: "confirm_required",
-        message: `${summary}. ${changed.length} existing files would be replaced. Nothing was uploaded: ask the user once to approve the whole list, then repeat the call with confirm=true.`,
+        message: `${summary}. ${others.length} existing files would be replaced. Nothing was uploaded: ask the user once to approve the whole list, then repeat the call with confirm=true.`,
         ...plan,
       };
 
@@ -650,7 +700,28 @@ export class FileManager {
           await r.body?.cancel();
         }
     }
-    for (const p of folders) await this.mkcol(desk, segs(p));
+    for (const p of folders) {
+      await this.mkcol(desk, segs(p));
+      remote.set(p, { path: p, type: "folder", size: 0 });
+      missing.delete(p);
+    }
+    // After the user approved replacing files in it once, the folder becomes the MCP's too.
+    if (
+      (owned || (mirror && dest.length && i.confirm)) &&
+      !remote.has(markPath)
+    ) {
+      const r = await this.api.storage("PUT", desk, href(segs(markPath)), {
+        body: Buffer.from(mark),
+        headers: { "Content-Type": "application/octet-stream" },
+      });
+      await r.body?.cancel();
+      if (r.status === 201 || r.status === 204)
+        remote.set(markPath, {
+          path: markPath,
+          type: "file",
+          size: Buffer.byteLength(mark),
+        });
+    }
     const uploaded: string[] = [];
     const failed: string[] = [];
     const queue = [
@@ -666,10 +737,12 @@ export class FileManager {
       }
       const p = full(f.rel);
       try {
-        const outcome = await this.upload(desk, f, p, replace);
+        const outcome = await this.upload(desk, f, p, replace, owned);
         this.written.set(desk, Date.now());
-        if (outcome === "uploaded") uploaded.push(p);
-        else conflicts.push(`${p} (${outcome})`);
+        if (outcome === "uploaded") {
+          uploaded.push(p);
+          remote.set(p, { path: p, type: "file", size: f.size });
+        } else conflicts.push(`${p} (${outcome})`);
       } catch (err) {
         if (
           err instanceof ToolError &&
@@ -685,6 +758,8 @@ export class FileManager {
       }
     });
     if (stop && !uploaded.length) throw stop;
+    if (remaining)
+      this.listings.set(listingKey, { at: Date.now(), remote, missing });
     const status = remaining
       ? "in_progress"
       : failed.length || conflicts.length
@@ -815,7 +890,9 @@ export class FileManager {
     f: Local,
     target: string,
     replace: boolean,
-  ) {
+    owned = false,
+  ): Promise<string> {
+    const key = `${desk}|${target}`;
     const tmp = [TEMP, TEMP_PREFIX + randomUUID()];
     const hash = createHash("sha256");
     const put = async (body: Uint8Array<ArrayBuffer>, range?: string) => {
@@ -878,6 +955,18 @@ export class FileManager {
       await r.body?.cancel();
       if (r.status === 412) {
         await clean();
+        // There already: an earlier attempt of ours that landed late, or a half-written copy.
+        const landed = hash.copy().digest("hex");
+        if (
+          (await this.checksum(desk, target, f.size).catch(() => null)) ===
+          landed
+        ) {
+          this.unfinished.delete(key);
+          this.verified.set(key, { sha256: landed, size: f.size });
+          return "uploaded";
+        }
+        if (this.unfinished.has(key) || owned)
+          return this.upload(desk, f, target, true);
         return "created by someone else during sync; not replaced";
       }
       // MOVE is not repeated: after a gateway error the checksum below tells whether it landed.
@@ -892,12 +981,15 @@ export class FileManager {
       throw err;
     }
     const sha = hash.digest("hex");
-    if ((await this.checksum(desk, target, f.size)) !== sha)
+    if ((await this.checksum(desk, target, f.size)) !== sha) {
+      this.unfinished.add(key);
       throw new ToolError(
         "verify_failed",
-        "The file did not land intact (storage busy); repeat the same call.",
+        "The file did not land intact (storage busy); repeat the same call, which replaces it.",
       );
-    this.verified.set(`${desk}|${target}`, { sha256: sha, size: f.size });
+    }
+    this.unfinished.delete(key);
+    this.verified.set(key, { sha256: sha, size: f.size });
     return "uploaded";
   }
 }

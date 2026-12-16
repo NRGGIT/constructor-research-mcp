@@ -151,6 +151,14 @@ function images(r: any) {
   ]);
 }
 
+/** ", no new line for N min …" for a live build log that has been quiet for two minutes. */
+function quiet(last?: string) {
+  const seconds = last ? (Date.now() - Date.parse(last)) / 1000 : 0;
+  return seconds >= 120
+    ? `; no new line for ${duration(seconds)}: a long step may print nothing, or the stream stalled and the MCP reconnects`
+    : "";
+}
+
 /** A build of this deployment: status, age, log coverage and steps with their durations. */
 function buildLines(b: any, running: boolean) {
   const age =
@@ -162,7 +170,7 @@ function buildLines(b: any, running: boolean) {
     log.coverage === "complete"
       ? `build log followed to its end (${log.lines_kept} lines kept)`
       : log.coverage === "live"
-        ? `build log live (${log.lines_kept} lines so far)`
+        ? `build log live (${log.lines_kept} lines so far${quiet(log.last_line_at)})`
         : log.coverage === "partial"
           ? `build log may be incomplete (${log.lines_kept} lines kept)`
           : "no build log captured";

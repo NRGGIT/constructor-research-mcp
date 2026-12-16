@@ -41,11 +41,22 @@ export class DeploymentRuntime {
     private readonly pollMilliseconds = 5000,
   ) {}
 
+  /**
+   * After a start, carries on the deployments a closed process left mid-way, from the last two
+   * hours. Paused ones (waiting for a key, an upload or a free place) stay paused: they may
+   * belong to another session, and continue only when someone checks them by ID.
+   */
   async recover() {
+    const since = Date.now() - 2 * 60 * 60 * 1000;
     for (const id of await this.engine.store.ids()) {
       try {
         const op = await this.engine.store.load(id);
-        if (op && !terminal.has(op.status) && op.status !== "needs_upload")
+        if (
+          op &&
+          !terminal.has(op.status) &&
+          !paused.has(op.status) &&
+          Date.parse(op.updated_at) > since
+        )
           this.wake(id);
       } catch {
         /* Corrupt/foreign checkpoints must not prevent MCP startup. */
@@ -73,6 +84,8 @@ export class DeploymentRuntime {
   }
   async lifecycle(kind: "start" | "stop", raw: unknown) {
     const i = lifecycleInput.parse(raw);
+    // A deployment that is about to be cancelled stops running here first.
+    if (kind === "stop" && i.deployment_id) await this.pause(i.deployment_id);
     return this.execute(() => this.engine.lifecycle(kind, i), i.wait_seconds);
   }
   async get(raw: unknown) {
@@ -197,7 +210,7 @@ export class DeploymentRuntime {
         }
         // API failures normally become structured engine results. Persist unexpected local failures too.
         try {
-          await this.engine.store.exclusive(async () => {
+          await this.engine.store.locked(id, async () => {
             const op = await this.engine.store.load(id);
             if (!op) return;
             op.status = op.pending ? "needs_reconciliation" : "failed";
@@ -249,7 +262,12 @@ export class DeploymentRuntime {
       readiness: ready.readiness,
       readiness_checks: ready.readiness_checks,
       message:
-        [ready.message ?? op.result?.message, replacedNote(op.replaced)]
+        [
+          op.cancelled &&
+            `Cancelled deployment ${op.cancelled}: nothing more is built or started for it.`,
+          ready.message ?? op.result?.message,
+          replacedNote(op.replaced),
+        ]
           .filter(Boolean)
           .join(" ") || undefined,
       replaced: op.replaced,

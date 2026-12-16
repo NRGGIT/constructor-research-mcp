@@ -28,9 +28,13 @@ import {
 
 const NOTICE =
   "Start requested; application readiness is unverified. Initial small deployments usually take 1–2 minutes; updates often take tens of seconds. These are estimates.";
+/** What a deployment cancelled by stop_app says. */
+const CANCELLED =
+  "Cancelled with stop_app: nothing more is built, configured or started for it. Builds it already submitted finish on Constructor but are not used; nothing was deleted.";
 /** How long a stop waits for Constructor to report its services stopped. */
 const STOP_WAIT_MS = 3 * 60 * 1000;
 export const terminal = new Set([
+  "cancelled",
   "started",
   "stopped",
   "built",
@@ -401,12 +405,15 @@ export class DeploymentEngine {
     delete op.errorSeen[key];
     if (this.files && source.local_path)
       try {
-        await this.files.sync({
-          project_id: op.project_id,
-          desk_id: source.desk_id,
-          local_path: source.local_path,
-          remote_path: source.remote_path ?? "",
-        });
+        await this.files.sync(
+          {
+            project_id: op.project_id,
+            desk_id: source.desk_id,
+            local_path: source.local_path,
+            remote_path: source.remote_path ?? "",
+          },
+          { owned: true },
+        );
       } catch (err) {
         if (err instanceof ToolError && err.code === "needs_key") throw err;
       }
@@ -966,12 +973,14 @@ export class DeploymentEngine {
         }
         if (!op?.application_id || !touched.has(op.application_id)) continue;
         if (terminal.has(op.status)) continue;
-        op.status = "superseded";
-        delete op.pending;
-        op.message =
-          "Ended because its application or services were deleted (delete_resources).";
-        await this.store.save(op);
-        ended.push(op.id);
+        if (
+          await this.end(
+            op.id,
+            "superseded",
+            "Ended because its application or services were deleted (delete_resources).",
+          )
+        )
+          ended.push(op.id);
       }
     });
     const results: {
@@ -1085,13 +1094,25 @@ export class DeploymentEngine {
     if (kind === "stop" && input.run_duration)
       bad("run_duration is for start_app; stop_app takes none.");
     // A deployment names its project, application and the services it started.
+    let cancelled: string | undefined;
     if (deployment_id) {
-      const op = await this.store.load(deployment_id);
+      let op = await this.store.load(deployment_id);
       if (!op) bad("Deployment ID not found.");
-      if (!op.application_id || !op.project_id)
+      // Stopping an unfinished deployment cancels it first: nothing resumes it afterwards.
+      if (
+        kind === "stop" &&
+        !terminal.has(op.status) &&
+        (await this.end(op.id, "cancelled", CANCELLED))
+      ) {
+        cancelled = op.id;
+        op = (await this.store.load(op.id))!;
+      }
+      if (!op.application_id || !op.project_id) {
+        if (cancelled) return this.view(op, false);
         bad(
           `Deployment ${deployment_id} has not created an application, so it runs no service.`,
         );
+      }
       if (input.project_id && input.project_id !== op.project_id)
         bad("project_id does not match the project of this deployment.");
       if (input.application_id && input.application_id !== op.application_id)
@@ -1108,10 +1129,15 @@ export class DeploymentEngine {
         `${kind}_app needs application_id (get_deployment with no arguments lists them) or deployment_id.`,
       );
     input.project_id ??= await this.locateApplication(input.application_id);
-    return this.submit(kind, input);
+    return this.submit(kind, input, cancelled);
   }
-  private async submit(kind: Operation["kind"], input: any) {
-    return this.store.exclusive(async () => {
+  private async submit(
+    kind: Operation["kind"],
+    input: any,
+    cancelled?: string,
+  ) {
+    let uploaded = false;
+    const id = await this.store.exclusive(async () => {
       input = { ...input };
       delete input.wait_seconds;
       delete input.deployment_id;
@@ -1135,8 +1161,8 @@ export class DeploymentEngine {
             JSON.stringify({ ...op.input, files_uploaded: undefined })) !== key
         )
           bad("request_id was already used with different arguments.");
-        if (input.files_uploaded) op.input.files_uploaded = true;
-        return this.advance(op);
+        uploaded = !!input.files_uploaded;
+        return op.id;
       }
       // Validate known topology before any authenticated mutation; existing services are checked below.
       if (kind === "deploy") ordered(input.services);
@@ -1157,6 +1183,7 @@ export class DeploymentEngine {
         started: [],
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
+        ...(cancelled ? { cancelled } : {}),
       };
       // A run-time change alone touches no image or setting: other deployments go on.
       if (
@@ -1166,13 +1193,57 @@ export class DeploymentEngine {
       )
         op.replaced = await this.supersede(op);
       await this.store.save(op);
-      return this.advance(op);
+      return op.id;
+    });
+    return this.drive(
+      id,
+      uploaded ? (op) => (op.input.files_uploaded = true) : undefined,
+    );
+  }
+  /**
+   * One step of a deployment under its own lock. When another process is in the middle of a
+   * step, the deployment's view instead of "busy": that process carries it on. A call that
+   * changes the deployment first (prepare) waits for the lock instead.
+   */
+  private async drive(id: string, prepare?: (op: Operation) => void) {
+    const waitMs = prepare ? this.store.opLockWaitMs : 250;
+    try {
+      return await this.store.locked(
+        id,
+        async () => {
+          const op = await this.store.load(id);
+          if (!op) bad("Deployment ID not found.");
+          prepare?.(op);
+          return this.advance(op);
+        },
+        waitMs,
+      );
+    } catch (err) {
+      if (!(err instanceof ToolError && err.code === "busy")) throw err;
+      const op = await this.store.load(id);
+      if (!op) bad("Deployment ID not found.");
+      return this.view(op, false);
+    }
+  }
+  /**
+   * Ends an unfinished deployment, waiting for a step in progress to finish first, so it
+   * cannot change anything afterwards. False when it had already ended.
+   */
+  private async end(id: string, status: string, message: string) {
+    return this.store.locked(id, async () => {
+      const op = await this.store.load(id);
+      if (!op || terminal.has(op.status)) return false;
+      op.status = status;
+      op.message = message;
+      delete op.pending;
+      await this.store.save(op);
+      return true;
     });
   }
   /**
    * Ends unfinished deployments of the same application, so an older one cannot apply its
    * images after the newer one. Builds it already submitted keep running on Constructor
-   * but are not used. Called under the store lock, so no step of theirs is mid-flight.
+   * but are not used. Each is ended under its own lock, after any step of it in progress.
    */
   private async supersede(op: Operation) {
     const replaced: NonNullable<Operation["replaced"]> = [];
@@ -1196,9 +1267,14 @@ export class DeploymentEngine {
         (op.kind === "stop" && old.status === "running_limit")
       )
         continue;
-      old.status = "superseded";
-      old.message = `Replaced by deployment ${op.id} for the same application; this one stopped here.`;
-      await this.store.save(old);
+      if (
+        !(await this.end(
+          old.id,
+          "superseded",
+          `Replaced by deployment ${op.id} for the same application; this one stopped here.`,
+        ))
+      )
+        continue;
       replaced.push({
         deployment_id: old.id,
         services_not_included:
@@ -1212,10 +1288,14 @@ export class DeploymentEngine {
     return replaced.length ? replaced : undefined;
   }
   private async resume(input: any, kind: "deploy" | "update") {
-    return this.store.exclusive(async () => {
+    return this.store.locked(input.deployment_id, async () => {
       const op = await this.store.load(input.deployment_id);
       if (!op || op.kind !== kind)
         bad("Deployment ID not found or operation type does not match.");
+      if (op.status === "cancelled")
+        bad(
+          "This deployment was cancelled. Send a new deploy_app or update_app instead.",
+        );
       if (op.pending || op.status === "needs_reconciliation")
         bad(
           "Inspect the uncertain mutation in Constructor before submitting a new operation.",
@@ -1469,15 +1549,17 @@ export class DeploymentEngine {
         })),
       };
     }
-    return this.store.exclusive(async () => {
+    if (!input.resume) {
       const op = await this.store.load(input.deployment_id!);
       if (!op) bad("Deployment ID not found.");
-      if (input.files_uploaded !== undefined) {
-        op.input.files_uploaded = input.files_uploaded;
-        await this.store.save(op);
-      }
-      return input.resume ? this.advance(op) : this.view(op, false);
-    });
+      return this.view(op, false);
+    }
+    return this.drive(
+      input.deployment_id!,
+      input.files_uploaded === undefined
+        ? undefined
+        : (op) => (op.input.files_uploaded = input.files_uploaded),
+    );
   }
   private async mutate(
     op: Operation,

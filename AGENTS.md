@@ -37,8 +37,11 @@ All three must pass before a commit; `npm publish` runs them again (`prepublishO
   operation directly.
 - **Steps must be idempotent.** `advance` may run again after a crash or from another
   process; check what already exists before creating it.
-- **State is shared between processes.** Read and write operations only under
-  `store.exclusive`; keep the lock for seconds, not for a whole build.
+- **State is shared between processes.** Change a deployment only under its own lock
+  (`store.locked(id)`, via `engine.drive` or `engine.end`); use the global `store.exclusive`
+  only for what spans deployments (submit and supersede, deletes, the project ledger), and
+  take a deployment's lock inside it, never the other way round. Reads need no lock. Keep
+  any lock for seconds, not for a whole build.
 - **Tool descriptions and messages are product text.** Agents act on them literally. Keep
   them short, concrete, and say what to do next. Every rule an agent is told lives once, in
   `src/guide.ts` (core instructions, `guide` topics, `nextAction`); descriptions and results

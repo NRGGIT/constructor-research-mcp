@@ -85,7 +85,7 @@ test("a missing or foreign key is caught locally with exact instructions; a key 
   }
 });
 
-test("deploy_app uploads a local folder, builds from it, and asks once before replacing files", async () => {
+test("deploy_app uploads a local folder, builds from it, replaces its own folder silently and asks once before replacing the user's files", async () => {
   const f = await platform();
   f.db.buildStatus = "done";
   const app = join(f.dir, "calculator");
@@ -137,29 +137,58 @@ test("deploy_app uploads a local folder, builds from it, and asks once before re
     }
     await new Promise((r) => setTimeout(r, 200));
 
+    // The disk folder is the MCP's own mirror of this local folder: replaced without asking.
     await writeFile(join(app, "index.html"), "<h1>v2</h1>");
-    const images = f.db.images.length;
-    const ask: any = await deploy("calc2");
-    assert.equal(ask.structuredContent.status, "confirm_required");
-    assert.deepEqual(ask.structuredContent.changed_files, [
-      "calculator/index.html",
-    ]);
-    assert.match(
-      ask.structuredContent.message,
-      /Nothing was built yet.*confirm=true/,
-    );
+    const again: any = await deploy("calc2");
     assert.equal(
-      f.db.dav.get("calculator/index.html").toString(),
-      "<h1>v1</h1>",
+      again.isError,
+      undefined,
+      JSON.stringify(again.structuredContent),
     );
-    assert.equal(f.db.images.length, images);
-
-    const ok: any = await deploy("calc2", { confirm: true });
-    assert.equal(ok.isError, undefined, JSON.stringify(ok.structuredContent));
+    assert.notEqual(again.structuredContent.status, "confirm_required");
     assert.equal(
       f.db.dav.get("calculator/index.html").toString(),
       "<h1>v2</h1>",
     );
+
+    // A disk folder that held the user's files before: asks once before replacing them.
+    f.db.dav.set("site", null);
+    f.db.dav.set("site/index.html", Buffer.from("<h1>user</h1>"));
+    const site = join(f.dir, "site");
+    await mkdir(site, { recursive: true });
+    await writeFile(join(site, "Dockerfile"), "FROM nginx\nEXPOSE 8080\n");
+    await writeFile(join(site, "index.html"), "<h1>mine</h1>");
+    const images = f.db.images.length;
+    const fromSite = (extra: any = {}) =>
+      client.callTool({
+        name: "deploy_app",
+        arguments: {
+          desk_url: url,
+          application_name: "site",
+          wait_seconds: 0,
+          services: [
+            {
+              name: "web",
+              build: { local_path: site },
+              ports: [{ number: 8080, expose_to_internet: true }],
+            },
+          ],
+          ...extra,
+        },
+      }) as Promise<any>;
+    const ask: any = await fromSite();
+    assert.equal(ask.structuredContent.status, "confirm_required");
+    assert.deepEqual(ask.structuredContent.changed_files, ["site/index.html"]);
+    assert.match(
+      ask.structuredContent.message,
+      /Nothing was built yet.*confirm=true/,
+    );
+    assert.equal(f.db.dav.get("site/index.html").toString(), "<h1>user</h1>");
+    assert.equal(f.db.images.length, images);
+
+    const ok: any = await fromSite({ confirm: true });
+    assert.equal(ok.isError, undefined, JSON.stringify(ok.structuredContent));
+    assert.equal(f.db.dav.get("site/index.html").toString(), "<h1>mine</h1>");
   } finally {
     await client.close();
     await f.close();

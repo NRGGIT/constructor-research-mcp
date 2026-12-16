@@ -235,14 +235,17 @@ async function main() {
           .join("/");
         const key = JSON.stringify([b.desk_id, b.local_path, remote]);
         if (!done.has(key)) {
-          const r = await files.sync({
-            project_id: a.project_id,
-            desk_id: b.desk_id,
-            local_path: b.local_path,
-            remote_path: remote,
-            exclude: await dockerignore(b.local_path),
-            confirm: a.confirm,
-          });
+          const r = await files.sync(
+            {
+              project_id: a.project_id,
+              desk_id: b.desk_id,
+              local_path: b.local_path,
+              remote_path: remote,
+              exclude: await dockerignore(b.local_path),
+              confirm: a.confirm,
+            },
+            { owned: true },
+          );
           if (r.status !== "synced")
             return {
               ...r,
@@ -515,7 +518,7 @@ async function main() {
   );
   register(
     "stop_app",
-    "Stop all or the named services of an application (application_id), or the services a deployment started (deployment_id). Waits up to wait_seconds for Constructor to report them stopped; status stopping means it is still on the way. A stopped service frees its place under the running limit.",
+    "Stop all or the named services of an application (application_id), or a deployment (deployment_id): it is cancelled if still waiting or building, and the services it started are stopped. Waits up to wait_seconds for Constructor to report them stopped; status stopping means still on the way. Deletes nothing.",
     lifecycleTool,
     (a) => runtime.lifecycle("stop", a),
     false,
