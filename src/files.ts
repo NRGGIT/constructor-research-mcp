@@ -15,7 +15,7 @@ import {
 
 /** Single PUTs above ~9 MB are rejected with 413, so larger files go in ranged chunks. */
 const CHUNK = 4 * 1024 * 1024;
-const MAX_FILE = 100 * 1024 * 1024;
+export const MAX_FILE = 100 * 1024 * 1024;
 const MAX_FILES = 2000;
 /** Stop starting new uploads after this long so each call returns before client tool timeouts. */
 const UPLOAD_WINDOW = 45000;
@@ -101,7 +101,7 @@ function glob(p: string) {
     .join("");
   return new RegExp("^" + body + "$");
 }
-function matcher(patterns: string[]) {
+export function matcher(patterns: string[]) {
   const res = [...SKIP, ...patterns].map(glob);
   return (rel: string) => res.some((r) => r.test(basename(rel)) || r.test(rel));
 }
@@ -480,7 +480,14 @@ export class FileManager {
    * Uploads new and changed files. `owned`: a deployment's build.local_path, whose disk folder
    * the MCP created and marks; changed files there are replaced without asking.
    */
-  async sync(raw: unknown, { owned: mirror = false } = {}) {
+  async sync(
+    raw: unknown,
+    {
+      owned: mirror = false,
+      /** The folder the disk folder mirrors, when local_path is a copy of it (an archive). */
+      owner,
+    }: { owned?: boolean; owner?: string } = {},
+  ) {
     const i = syncFilesInput.parse(raw);
     this.notHere(i.desk_id);
     const begun = Date.now();
@@ -593,7 +600,7 @@ export class FileManager {
       );
     // A folder the MCP creates now for a deployment, or marked by it for this local folder.
     const markPath = full(OWNER_MARK);
-    const mark = ownerMark(i.local_path);
+    const mark = ownerMark(owner ?? i.local_path);
     let owned = false;
     if (mirror && dest.length) {
       const e = remote.get(markPath);
@@ -994,8 +1001,15 @@ export class FileManager {
   }
 }
 
-/** Dockerfile problems the platform will not report clearly: wrong name, missing FROM/EXPOSE, localhost use. */
-export function lintDockerfile(path: string, text: string, ports: number[]) {
+/**
+ * Dockerfile problems the platform will not report clearly: wrong name, missing FROM/EXPOSE,
+ * localhost use. ports null: a job's image, which serves nothing, so only the build is checked.
+ */
+export function lintDockerfile(
+  path: string,
+  text: string,
+  ports: number[] | null,
+) {
   const out: string[] = [];
   const name = basename(path);
   if (name !== "Dockerfile" && !name.endsWith(".dockerfile"))
@@ -1009,6 +1023,8 @@ export function lintDockerfile(path: string, text: string, ports: number[]) {
     .filter((l) => l && !l.startsWith("#"));
   const cmd = (l: string) => l.split(/\s+/)[0].toUpperCase();
   if (!lines.some((l) => cmd(l) === "FROM")) out.push("No FROM instruction.");
+  shortNames(lines, cmd, out);
+  if (!ports) return out;
   const exposed = lines
     .filter((l) => cmd(l) === "EXPOSE")
     .flatMap((l) => l.split(/\s+/).slice(1))
@@ -1049,25 +1065,6 @@ export function lintDockerfile(path: string, text: string, ports: number[]) {
     out.push(
       "ENV points at localhost: if that is another service of this app, use a reference in environment_variables instead. A process inside the same container may use localhost.",
     );
-  // Short names like axllent/mailpit resolve only through the builder's alias list.
-  const short = lines
-    .filter((l) => cmd(l) === "FROM")
-    .map(
-      (l) => l.split(/\s+/).find((w, n) => n > 0 && !w.startsWith("--")) ?? "",
-    )
-    .filter((ref) => {
-      const parts = ref.split("/");
-      return (
-        parts.length === 2 &&
-        !/[.:]/.test(parts[0]) &&
-        parts[0] !== "localhost" &&
-        !ref.includes("$")
-      );
-    });
-  for (const ref of [...new Set(short)])
-    out.push(
-      `FROM ${ref} has no registry; the builder may not resolve short names. Write FROM docker.io/${ref}.`,
-    );
   // Compose-style service hosts ("cerbos:3592") resolve only inside docker-compose.
   const hosts = lines
     .filter((l) => cmd(l) === "ENV")
@@ -1087,6 +1084,33 @@ export function lintDockerfile(path: string, text: string, ports: number[]) {
       `${script} is run as the entrypoint but never made executable. Files uploaded to a desk lose the executable bit, so the container exits at once without printing anything. Add RUN chmod 0755 ${script} after the COPY (or COPY --chmod=0755).`,
     );
   return out;
+}
+
+/** FROM user/image without a registry: the builder may not resolve it. */
+function shortNames(
+  lines: string[],
+  cmd: (l: string) => string,
+  out: string[],
+) {
+  // Short names like axllent/mailpit resolve only through the builder's alias list.
+  const short = lines
+    .filter((l) => cmd(l) === "FROM")
+    .map(
+      (l) => l.split(/\s+/).find((w, n) => n > 0 && !w.startsWith("--")) ?? "",
+    )
+    .filter((ref) => {
+      const parts = ref.split("/");
+      return (
+        parts.length === 2 &&
+        !/[.:]/.test(parts[0]) &&
+        parts[0] !== "localhost" &&
+        !ref.includes("$")
+      );
+    });
+  for (const ref of [...new Set(short)])
+    out.push(
+      `FROM ${ref} has no registry; the builder may not resolve short names. Write FROM docker.io/${ref}.`,
+    );
 }
 
 /** Config files (nginx .conf/.template) the Dockerfile copies from the build context; at most five. */
@@ -1147,5 +1171,6 @@ export interface BuildSource {
   service: string;
   desk_id: string;
   dockerfile: string;
-  ports: number[];
+  /** null for a job's image, which serves nothing. */
+  ports: number[] | null;
 }

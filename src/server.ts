@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { LogFollower, type LogKind } from "./logs.js";
 
 import { located, resolveDeskUrl, type Scope } from "./location.js";
+import { packBuild } from "./archive.js";
 import { diskPath } from "./desk.js";
 import {
   core,
@@ -36,6 +37,7 @@ const DESK_DEFAULT = new Set([
   "start_app",
   "stop_app",
   "delete_resources",
+  "run_job",
 ]);
 import { ZodError } from "zod";
 import {
@@ -44,6 +46,7 @@ import {
   deployInput,
   updateInput,
   lifecycleTool,
+  jobTool,
   deleteInput,
   getInput,
   logsInput,
@@ -193,7 +196,8 @@ async function main() {
     }
     if (!single && a.services?.some((x: any) => x.build?.local_path)) {
       // Upload local sources first, once per (disk, local folder, disk folder).
-      const done = new Set<string>();
+      // Each upload's local folder: the build folder, or the packed copy of an archive.
+      const done = new Map<string, string>();
       const services = [];
       for (const x of a.services) {
         const b = x.build;
@@ -210,7 +214,7 @@ async function main() {
               "invalid_input",
               `Service ${x.name}: local_path ${b.local_path} is outside this desk's project folder ${here.root}, which is the desk's disk. Move the sources into ${here.root}, then call again.`,
             );
-          const { local_path: _l, remote_path: _r, ...rest } = b;
+          const { local_path: _l, remote_path: _r, archive: _a, ...rest } = b;
           services.push({
             ...x,
             build: {
@@ -233,18 +237,39 @@ async function main() {
           .split("/")
           .filter(Boolean)
           .join("/");
-        const key = JSON.stringify([b.desk_id, b.local_path, remote]);
+        const inside = (b.dockerfile ?? "Dockerfile")
+          .split("/")
+          .filter(Boolean);
+        // An archive goes to the folder of its Dockerfile, as that folder's files would.
+        const target = b.archive
+          ? [...remote.split("/"), ...inside.slice(0, -1)]
+              .filter(Boolean)
+              .join("/")
+          : remote;
+        const key = JSON.stringify([
+          b.desk_id,
+          b.local_path,
+          target,
+          !!b.archive,
+        ]);
         if (!done.has(key)) {
+          const packed = b.archive
+            ? await packBuild(b.local_path, b.dockerfile ?? "Dockerfile")
+            : undefined;
+          if (packed)
+            notes.push(
+              `${x.name}: uploaded as one archive (${packed.files} files, ${Math.max(1, Math.round(packed.bytes / 1048576))} MB); its Dockerfile on the disk reads from it.${packed.skipped.length ? ` Left out: ${packed.skipped.slice(0, 5).join(", ")}${packed.skipped.length > 5 ? ` and ${packed.skipped.length - 5} more` : ""}.` : ""}${packed.notes.length ? ` ${packed.notes.join(" ")}` : ""}`,
+            );
           const r = await files.sync(
             {
               project_id: a.project_id,
               desk_id: b.desk_id,
-              local_path: b.local_path,
-              remote_path: remote,
-              exclude: await dockerignore(b.local_path),
+              local_path: packed?.dir ?? b.local_path,
+              remote_path: target,
+              exclude: packed ? [] : await dockerignore(b.local_path),
               confirm: a.confirm,
             },
-            { owned: true },
+            { owned: true, owner: b.local_path },
           );
           if (r.status !== "synced")
             return {
@@ -257,18 +282,22 @@ async function main() {
                     : "Resolve the listed files, then repeat the call."
               }`,
             };
-          done.add(key);
+          done.set(key, packed?.dir ?? b.local_path);
         }
-        const inside = (b.dockerfile ?? "Dockerfile")
-          .split("/")
-          .filter(Boolean);
+        const { archive: _a, ...kept } = b;
         services.push({
           ...x,
           build: {
-            ...b,
-            remote_path: remote,
+            ...kept,
+            // A retry after builder trouble uploads this folder again.
+            local_path: done.get(key),
+            remote_path: target,
             dockerfile:
-              "/" + [...remote.split("/").filter(Boolean), ...inside].join("/"),
+              "/" +
+              [
+                ...target.split("/").filter(Boolean),
+                ...(b.archive ? inside.slice(-1) : inside),
+              ].join("/"),
           },
         });
       }
@@ -296,7 +325,7 @@ async function main() {
             service: x.name,
             desk_id: x.build.desk_id,
             dockerfile: x.build.dockerfile,
-            ports: (x.ports ?? []).map((p: any) => p.number),
+            ports: x.job ? null : (x.ports ?? []).map((p: any) => p.number),
           }));
     if (!sources.length || !a.project_id) return fn(a);
     const pre = await files.preflight(a.project_id, sources);
@@ -523,6 +552,42 @@ async function main() {
     (a) => runtime.lifecycle("stop", a),
     false,
     25000,
+    "deploy",
+  );
+  register(
+    "run_job",
+    "Run tests or another one-off task as an image build: its RUN steps do the work, the build log is the result (exit code, JOB-RESULT lines). Uses no running-service place; the image is deleted afterwards unless keep_image. Takes build.local_path like deploy_app. Runs in the background; next_action says how to wait. See guide test_jobs.",
+    jobTool,
+    async (a) => {
+      const i = jobTool.parse(a);
+      if (!i.project_id)
+        throw new ToolError(
+          "no_target",
+          "run_job needs desk_url (the desk link from the user) or project_id. If the user named a project or desk earlier in the conversation, pass it; otherwise ask which one.",
+        );
+      // The same path as one service of deploy_app: desk, upload, Dockerfile checks.
+      return checked(async (d: any) => {
+        const b = d.services[0].build;
+        return runtime.job({
+          project_id: d.project_id,
+          desk_id: b.desk_id,
+          dockerfile: b.dockerfile,
+          ephemeral_build_disk_size_gb: b.ephemeral_build_disk_size_gb,
+          name: i.name,
+          keep_image: i.keep_image,
+          request_id: i.request_id,
+          wait_seconds: d.wait_seconds,
+        });
+      })({
+        project_id: i.project_id,
+        application_name: `job-${i.name}`,
+        services: [{ name: i.name, build: i.build, job: true }],
+        confirm: i.confirm,
+        wait_seconds: i.wait_seconds,
+      });
+    },
+    false,
+    60000,
     "deploy",
   );
   register(

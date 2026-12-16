@@ -21,8 +21,11 @@ import { DeploymentRuntime } from "../src/runtime.js";
 // What an agent reads: short core instructions, short descriptions, rules read on demand,
 // one home per rule, and text results only (agent-experience review, 16 Dec 2026).
 
-/** Budget for everything tools/list sends; 0.7.0's descriptions and schemas alone were 34 KB. */
-const TOOLS_BUDGET = 28000;
+/**
+ * Budget for everything tools/list sends; 0.7.0's descriptions and schemas alone were 34 KB.
+ * Fifteen tools fit in 28,000 characters; run_job added about 2,300.
+ */
+const TOOLS_BUDGET = 30500;
 
 async function connect(env: Record<string, string> = {}) {
   const f = await platform();

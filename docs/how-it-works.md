@@ -29,25 +29,26 @@ one lock file per deployment and one short global lock. That is the whole coordi
 
 ## Module map
 
-| Module                    | Responsibility                                                                                                                                                           |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `config.ts`               | Settings from environment variables (`configFromEnv`), the package version, the wait command line.                                                                       |
-| `desk.ts`                 | Detects that the MCP runs inside a Constructor desk (`ROLOS_*` / `RESEARCH_*` variables) and maps local paths to the desk's disk.                                        |
-| `key.ts`                  | The key file (`~/.config/constructor-research/access-key.json`, mode 600), checking a key, and choosing where requests go (`routeKey`).                                  |
-| `api.ts`                  | `PlatformApi`: every HTTP request to Constructor. Adds the key header, picks the origin, enforces time budgets, turns HTTP failures into `ToolError`s.                   |
-| `schemas.ts`              | Zod input schemas of all tools, with short field descriptions that point to a guide topic.                                                                               |
-| `guide.ts`                | Every rule the agent is told, in one place: the core instructions, the `guide` topics, `nextAction`, and their length budgets.                                           |
-| `location.ts`             | `desk_url` → project and desk IDs; which Constructor a link may come from.                                                                                               |
-| `server.ts`               | Registers the fifteen tools (with the core instructions from `guide.ts`), desk defaults, external-image registration before a deployment.                                |
-| `runtime.ts`              | `DeploymentRuntime`: runs operations in the background and answers "wait up to N seconds".                                                                               |
-| `deployment.ts`           | `DeploymentEngine`: the deployment logic itself — one `advance` step at a time.                                                                                          |
-| `store.ts`                | `StateStore`: saved operations (one JSON file each), heartbeats, the per-deployment and global locks.                                                                    |
-| `files.ts`                | `FileManager`: the desk disk over WebDAV — list, upload (sync), move, delete — and Dockerfile checks (lint, preflight).                                                  |
-| `logs.ts`                 | `LogFollower`: follows live build and service logs and keeps the last lines on disk, masked (`redact`).                                                                  |
-| `diagnose.ts`             | Reads kept log lines: error excerpts (`diagnostics`), failure cause (`classify`: compile, transient, memory, image_name, unknown), build steps with durations, `redact`. |
-| `text.ts`                 | `render`: the text of every tool result and of the wait command; the only thing the agent reads (no `structuredContent` by default).                                     |
-| `wait.ts`                 | The wait CLI and the client hooks that wake an agent when a deployment ends.                                                                                             |
-| `agents.ts`, `install.ts` | Finds coding agents on the machine and writes the MCP entry into each one's settings.                                                                                    |
+| Module                    | Responsibility                                                                                                                                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `config.ts`               | Settings from environment variables (`configFromEnv`), the package version, the wait command line.                                                                                                     |
+| `desk.ts`                 | Detects that the MCP runs inside a Constructor desk (`ROLOS_*` / `RESEARCH_*` variables) and maps local paths to the desk's disk.                                                                      |
+| `key.ts`                  | The key file (`~/.config/constructor-research/access-key.json`, mode 600), checking a key, and choosing where requests go (`routeKey`).                                                                |
+| `api.ts`                  | `PlatformApi`: every HTTP request to Constructor. Adds the key header, picks the origin, enforces time budgets, turns HTTP failures into `ToolError`s.                                                 |
+| `schemas.ts`              | Zod input schemas of all tools, with short field descriptions that point to a guide topic.                                                                                                             |
+| `guide.ts`                | Every rule the agent is told, in one place: the core instructions, the `guide` topics, `nextAction`, and their length budgets.                                                                         |
+| `location.ts`             | `desk_url` → project and desk IDs; which Constructor a link may come from.                                                                                                                             |
+| `server.ts`               | Registers the sixteen tools (with the core instructions from `guide.ts`), desk defaults, external-image registration and uploads before a deployment or job.                                           |
+| `runtime.ts`              | `DeploymentRuntime`: runs operations in the background and answers "wait up to N seconds".                                                                                                             |
+| `deployment.ts`           | `DeploymentEngine`: the deployment logic itself — one `advance` step at a time.                                                                                                                        |
+| `store.ts`                | `StateStore`: saved operations (one JSON file each), heartbeats, the per-deployment and global locks.                                                                                                  |
+| `files.ts`                | `FileManager`: the desk disk over WebDAV — list, upload (sync), move, delete — and Dockerfile checks (lint, preflight).                                                                                |
+| `archive.ts`              | `build.archive`: packs a build folder into a deterministic `context.tar` and rewrites the Dockerfile to read from it (`packBuild`, `writeTar`, `rewriteDockerfile`).                                   |
+| `logs.ts`                 | `LogFollower`: follows live build and service logs and keeps the last lines on disk, masked (`redact`).                                                                                                |
+| `diagnose.ts`             | Reads kept log lines: error excerpts (`diagnostics`), failure cause (`classify`: compile, transient, memory, image_name, unknown), build steps with durations, a job's result (`jobResult`), `redact`. |
+| `text.ts`                 | `render`: the text of every tool result and of the wait command; the only thing the agent reads (no `structuredContent` by default).                                                                   |
+| `wait.ts`                 | The wait CLI and the client hooks that wake an agent when a deployment ends.                                                                                                                           |
+| `agents.ts`, `install.ts` | Finds coding agents on the machine and writes the MCP entry into each one's settings.                                                                                                                  |
 
 ## Talking to Constructor (`api.ts`, `key.ts`)
 
@@ -190,11 +191,11 @@ stopping a service is one of the options that pause offers.
 
 ### 5. Statuses
 
-| Kind                                  | Statuses                                                                                                     |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| In progress                           | `preparing`, `building`, `configuring`, `starting`, `waiting`, `verifying`, `stopping`                       |
-| Paused, waiting for the user or agent | `needs_key`, `needs_upload`, `running_limit`                                                                 |
-| Final                                 | `started`, `stopped`, `built`, `updated`, `failed`, `confirm_required`, `needs_reconciliation`, `superseded` |
+| Kind                                  | Statuses                                                                                                                                       |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| In progress                           | `preparing`, `building`, `configuring`, `starting`, `waiting`, `verifying`, `stopping`                                                         |
+| Paused, waiting for the user or agent | `needs_key`, `needs_upload`, `running_limit`                                                                                                   |
+| Final                                 | `started`, `stopped`, `built`, `updated`, `succeeded` (a job), `failed`, `cancelled`, `confirm_required`, `needs_reconciliation`, `superseded` |
 
 A failed operation carries `failure`: the `stage` and `service` that failed, the Dockerfile,
 `log_tail` (the last log lines) and `diagnostics` (error blocks from the whole kept log) when
@@ -226,6 +227,28 @@ Every result is rendered to text by `text.ts` (`render`); the wait command print
 `update_app` without `project_id` or `desk_url` asks `engine.locateApplication`: earlier
 operations on this machine first, then every project with deployment on; the project is used
 only when exactly one has the application, never by name.
+
+### Jobs (`run_job`)
+
+A job is an operation of kind `job`: a `build_image` whose image is named `job-<name>`. Its
+log is the result. `server.ts` treats it as one service of `deploy_app` (desk, upload,
+archive, Dockerfile checks; `ports: null` skips the checks for serving), then
+`runtime.job` → `engine.runJob` submits it. It runs through `advanceBuild` like a build.
+When the image is `done`, or its build fails for good, `finishJob`:
+
+1. settles the build log and reads it with `diagnose.jobResult`: the `JOB-RESULT` lines and
+   blocks (last 200, 8,000 characters), the exit code from `JOB-EXIT: N` (the job's own), or
+   else from the builder's `exit status N` (a failed step), or 0 for a green build;
+2. saves that result (`op.job`), then deletes the image through `mutate`
+   (`DELETE /images/{id}`; best effort, "not found" counts as deleted) unless `keep_image`.
+   A run that crashed in between finishes from the saved result, even with the image gone;
+3. ends the operation `succeeded` (exit code 0) or `failed`. A failed build also gets
+   `buildFailed`'s `failure` (diagnostics, cause, coverage) with `stage: job`. Its message
+   is the job's own, not the advice to resume with `deployment_id`.
+
+`buildError` retries a failed job only when its log is empty or shows a transient cause: a
+failing test would fail the same way. A job creates no application, so it needs no running-service place. `next_action` for
+a failed job says that a failing test is a result.
 
 ## Deleting (`deployment.ts: deleteResources`)
 
@@ -335,6 +358,19 @@ replacing existing files (`confirm_required`). It honours `.dockerignore` and sk
 returns before the client's tool timeout; the agent repeats the call to continue. Moves and
 deletes are batched and approved once; nothing is overwritten silently.
 
+With `build.archive`, `server.ts` first calls `archive.ts: packBuild`. It writes `context.tar`
+(the folder that holds the Dockerfile, sorted, mtime 0, modes kept, same skips and
+`.dockerignore`, at most 100 MB) and the rewritten Dockerfile into
+`<tmp>/constructor-research-archives/<hash of folder and Dockerfile>/`. It then syncs that
+folder instead of the sources. `sync(…, {owner})` marks the disk folder with the original
+local folder, so switching to or from `archive` does not ask again. The packed folder becomes
+the service's `local_path`, so a retry after builder trouble uploads the same tar.
+`rewriteDockerfile` puts `FROM scratch AS mcp-context` + `ADD context.tar /` before the first
+`FROM` (after parser directives and global `ARG`s), turns `COPY`/`ADD` without `--from` into
+`COPY --from=mcp-context` with `/`-rooted sources, shifts numbered `--from=N`, adds
+`from=mcp-context` to bind mounts, and keeps `ADD` of URLs and heredoc bodies. `ADD` of a
+local archive now copies it unpacked; the result notes that.
+
 ## Setup (`install.ts`, `agents.ts`)
 
 `npx -y constructor-research-mcp@latest install` finds the coding agents on the machine
@@ -373,7 +409,7 @@ rule is written there once:
 
 - **Core instructions** (`core`, at most `CORE_BUDGET` = 2,000 characters), sent at
   `initialize`: key safety, where to act, asking before replacing or deleting, how to deploy
-  and wait, the running limit, run time, readiness. Inside a desk the "where" rule names the
+  and wait, the running limit, run time, readiness, `run_job` for tests. Inside a desk the "where" rule names the
   desk instead.
 - **Tool descriptions** (at most `DESCRIPTION_BUDGET` = 400 characters each, checked when a
   tool is registered) and short field descriptions in `schemas.ts`. They point to a topic

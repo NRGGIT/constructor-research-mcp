@@ -8,6 +8,7 @@ import {
   classify,
   clock,
   diagnostics,
+  jobResult,
   outOfMemory,
   steps,
 } from "./diagnose.js";
@@ -16,6 +17,7 @@ import {
   deployInput,
   updateInput,
   buildInput,
+  jobInput,
   listInput,
   lifecycleInput,
   getInput,
@@ -35,6 +37,7 @@ const CANCELLED =
 const STOP_WAIT_MS = 3 * 60 * 1000;
 export const terminal = new Set([
   "cancelled",
+  "succeeded",
   "started",
   "stopped",
   "built",
@@ -391,13 +394,21 @@ export class DeploymentEngine {
       return "fail";
     }
     // The same sources fail the same way: a second identical build only costs minutes.
-    if (["compile", "memory", "image_name"].includes(cause.kind)) {
+    // A job whose tests fail prints errors the MCP does not recognise: running it again would
+    // only fail again. Only a transient cause or a missing log gets the rebuild.
+    const jobFailed =
+      op.kind === "job" &&
+      cause.kind === "unknown" &&
+      (log?.lines.length ?? 0) > 0;
+    if (jobFailed || ["compile", "memory", "image_name"].includes(cause.kind)) {
       attempt.next = `not rebuilt automatically: ${
-        cause.kind === "compile"
-          ? "the sources do not compile"
-          : cause.kind === "memory"
-            ? "the build ran out of memory"
-            : "the base image name does not resolve"
+        jobFailed
+          ? "the job failed"
+          : cause.kind === "compile"
+            ? "the sources do not compile"
+            : cause.kind === "memory"
+              ? "the build ran out of memory"
+              : "the base image name does not resolve"
       }, and an identical rebuild fails the same way`;
       return "fail";
     }
@@ -1089,6 +1100,11 @@ export class DeploymentEngine {
   async buildImage(raw: unknown) {
     return this.submit("build", buildInput.parse(raw));
   }
+  /** A job: an image build whose steps run the work; its log is the result. */
+  async runJob(raw: unknown) {
+    const i = jobInput.parse(raw);
+    return this.submit("job", { ...i, name: `job-${i.name}` });
+  }
   async lifecycle(kind: "start" | "stop", raw: unknown) {
     const { deployment_id, ...input } = lifecycleInput.parse(raw);
     if (kind === "stop" && input.run_duration)
@@ -1633,7 +1649,8 @@ export class DeploymentEngine {
     try {
       op.message = undefined;
       await this.api.request("GET", "/auth/session");
-      if (op.kind === "build") return await this.advanceBuild(op);
+      if (op.kind === "build" || op.kind === "job")
+        return await this.advanceBuild(op);
       if (op.kind === "start" || op.kind === "stop")
         return await this.advanceLifecycle(op);
       return await this.advanceApp(op);
@@ -1873,15 +1890,98 @@ export class DeploymentEngine {
     const image = (await this.images(i.project_id, i.desk_id)).find(
       (x) => x.id === op.images.image,
     );
+    // A job whose result was read before a crash: its image may be gone already.
+    if (op.kind === "job" && op.job) {
+      await this.finishJob(op, image ?? { id: op.images.image }, op.job.built);
+      await this.store.save(op);
+      return this.view(op);
+    }
     if (image) this.followLogs(op, [image]);
     op.status = image?.build_status === "done" ? "built" : "building";
     if (image?.build_status === "error") {
       const next = await this.buildError(op, "image", image, i);
       if (next === "fail")
-        await this.buildFailed(op, "image", image, i.desk_id, i.dockerfile);
+        if (op.kind === "job") await this.finishJob(op, image, false);
+        else
+          await this.buildFailed(op, "image", image, i.desk_id, i.dockerfile);
     } else if (op.errorSeen) delete op.errorSeen.image;
+    if (op.kind === "job" && image?.build_status === "done")
+      await this.finishJob(op, image, true);
     await this.store.save(op);
     return this.view(op);
+  }
+  /**
+   * A job's build ended: its result is what its log says (marked lines, exit code). Its image
+   * was only the vehicle, so it is deleted unless the agent asked to keep it. The result is
+   * saved before the delete, so a run that crashed in between finishes from it.
+   */
+  private async finishJob(op: Operation, image: any, built: boolean) {
+    if (!op.job) {
+      const log = await this.logs?.settle(image.id, "build");
+      const lines = log?.lines ?? [];
+      op.job = {
+        ...jobResult(lines, built),
+        built,
+        image_deleted: false,
+        log_coverage: !log
+          ? "none"
+          : log.complete
+            ? "complete"
+            : log.state === "live"
+              ? "live"
+              : "partial",
+        log_tail: lines.slice(-20),
+      };
+      if (!built)
+        await this.buildFailed(
+          op,
+          "image",
+          image,
+          op.input.desk_id,
+          op.input.dockerfile,
+        );
+      await this.store.save(op);
+    }
+    const job = op.job;
+    if (!op.input.keep_image && !job.image_deleted)
+      try {
+        await this.mutate(
+          op,
+          "DELETE",
+          `/images/${e(image.id)}`,
+          undefined,
+          () => (job.image_deleted = true),
+        );
+      } catch (err) {
+        // Best effort: a job's result does not depend on its image being gone.
+        delete op.pending;
+        if (!(err instanceof ToolError) || err.code === "needs_key") throw err;
+        if (
+          err.status === 404 ||
+          (err.status === 421 && /not found/i.test(err.reason ?? ""))
+        )
+          job.image_deleted = true;
+      }
+    if (job.exit_code === 0) {
+      op.status = "succeeded";
+      delete op.failure;
+      op.message = `Job finished: exit code 0${job.exit_from === "job" ? " (JOB-EXIT)" : ""}.`;
+      return;
+    }
+    op.status = "failed";
+    if (job.built)
+      op.message = `Job finished: exit code ${job.exit_code} (JOB-EXIT). The build itself succeeded.`;
+    else {
+      // The build-failure advice (repeat with deployment_id) is for deployments, not jobs.
+      const f = op.failure;
+      const known =
+        f?.cause && f.cause !== "unknown" ? ` Cause: ${f.cause_reason}.` : "";
+      op.message =
+        job.exit_code === null
+          ? `Job failed: the build stopped before the job reported an exit code.${known} Fix the Dockerfile, then call run_job again.`
+          : `Job failed: a RUN step ended with exit code ${job.exit_code}, which ends the build; its output is in the last log lines.${known}`;
+    }
+    op.failure = { ...op.failure, stage: "job", image_id: image.id };
   }
   private async advanceLifecycle(op: Operation) {
     const list = await this.appList(op.project_id!);
@@ -2578,9 +2678,10 @@ export class DeploymentEngine {
       ...(op.attempts ? { build_attempts: op.attempts } : {}),
       replaced: op.replaced,
       volumes_to_wipe: op.volumes_to_wipe,
-      ...(op.kind !== "build" && op.kind !== "stop"
+      ...(!["build", "job", "stop"].includes(op.kind)
         ? { run_time: runTimeView(op.plan) }
         : {}),
+      ...(op.job ? { job: op.job } : {}),
       ...(op.status === "running_limit" && op.limit
         ? { running_limit: { ...op.limit, options: limitOptions(op) } }
         : {}),
@@ -2599,7 +2700,10 @@ export class DeploymentEngine {
             ),
           }
         : {}),
-      next_action: nextAction(op.status, { final: terminal.has(op.status) }),
+      next_action: nextAction(op.status, {
+        final: terminal.has(op.status),
+        job: op.kind === "job",
+      }),
     };
     if (cache) {
       op.result = result;

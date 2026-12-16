@@ -30,6 +30,7 @@ export function core(desk?: LocalDesk) {
     "Running limit: stop nothing the user did not choose. On running_limit, tell the user what is running and offer the listed options; with no user to ask, report it to whoever started you.",
     "Run time: services stop by themselves when run_duration ends (default 6h); tell the user when.",
     "Started is not ready: the result says whether the public URL answers.",
+    "Tests and other one-off tasks: run_job, not a deployed service.",
     `More rules, read when needed: guide(topic) with ${TOPIC_NAMES.join(", ")}. Results name the topic that applies.`,
   ].join("\n");
 }
@@ -59,10 +60,11 @@ export const TOPICS = {
     "On update, omit volumes to keep them; a supplied list replaces the current one. A change that wipes data returns confirm_required: ask the user, then repeat with confirm_volume_wipe=true.",
   ],
   files: [
-    "build.local_path in deploy_app/update_app uploads that folder, then builds; files matched by its .dockerignore are skipped. sync_files uploads without building.",
+    "build.local_path in deploy_app, update_app or run_job uploads that folder, then builds; files matched by its .dockerignore are skipped. sync_files uploads without building.",
     "Only new and changed files are sent (size and SHA-256); nothing on the disk is deleted. Replacing existing files needs confirm=true, after the user approved the list.",
     "Always skipped: .git, node_modules, .env, .venv, __pycache__, .DS_Store and files over 100 MB.",
-    "A large folder may take several calls: on in_progress, repeat the same call; finished files are skipped. For thousands of files, pack them into one archive in the folder and ADD it in the Dockerfile.",
+    "A large folder may take several calls: on in_progress, repeat the same call; finished files are skipped.",
+    "For thousands of files, set build.archive=true: the folder goes up as one tar file and the Dockerfile's COPY and ADD read from it. An ADD of a local .tar or .zip then copies the file without unpacking it.",
     "After a needs_upload pause: upload with sync_files, then get_deployment with files_uploaded=true.",
   ],
   hardware: [
@@ -102,9 +104,12 @@ export const TOPICS = {
     "Do not investigate with browser or debugging tools.",
   ],
   test_jobs: [
-    "To run tests or another one-off job on Constructor: build an image that runs it and either prints the result to its log or serves it on its public port.",
-    "deploy_app it, read the result (get_logs, or the public URL), then stop_app with the deployment_id at once: every running service takes a place under the running limit.",
-    "Give the job enough memory (guide hardware). Pack many files into one archive to upload them in one call (guide files).",
+    "run_job runs tests or another one-off task as an image build: its RUN steps do the work and the build log is the result. It takes no running-service place, and its image is deleted afterwards (keep_image=true keeps it).",
+    'A failing RUN step ends the build; the result is its exit code and errors. To report results even when tests fail, end the step with echo "JOB-EXIT: $?": the build stays green and that code is the result.',
+    "Mark result lines with JOB-RESULT: <text>, or print them between JOB-RESULT-BEGIN and JOB-RESULT-END lines. Only the last 2000 log lines are kept, so print the summary last (pytest -q --tb=short).",
+    "Exit code 0 with no test output and no result lines means the tests did not run: say so, never report it as a pass.",
+    "A job runs on the image builder: hardware does not apply, ephemeral_build_disk_size_gb sizes its disk. If it runs out of memory, lower the parallelism (pytest -n 2, cargo -j 2).",
+    "A test database or other helper runs inside the same RUN step (it may use localhost there). A job that must serve on a port is a deploy_app service instead: read the result, then stop_app with the deployment_id at once.",
   ],
   where_to_act: [
     "Use the project or desk the user named, now or earlier in the conversation. A desk link (browser address with /projects/<project>/desks/<desk>) goes in desk_url.",
@@ -138,10 +143,12 @@ export const see = (topic: Topic) => `See guide ${topic}.`;
 /** What to do next with an unfinished or failed deployment. One home for every next_action. */
 export function nextAction(
   status: string,
-  { wait, final }: { wait?: string; final?: boolean } = {},
+  { wait, final, job }: { wait?: string; final?: boolean; job?: boolean } = {},
 ): string | undefined {
   switch (status) {
     case "failed":
+      if (job)
+        return `Tell the user the exit code and the result lines or errors listed: a failing test is a result, not a fault of the MCP. get_logs with this deployment_id shows more. ${see("test_jobs")}`;
       return `Tell the user the failed stage/service and the errors listed; get_logs shows more. ${see("failures")}`;
     case "needs_key":
       return "Pass the key instructions above on to the user; after they saved the key, call get_deployment with this deployment_id.";

@@ -190,6 +190,26 @@ function buildLines(b: any, running: boolean) {
   return out;
 }
 
+/** A finished run_job: exit code and where it came from, its marked result lines, its image. */
+function jobLines(j: any) {
+  if (!j) return [];
+  const out = [
+    `Job: exit code ${j.exit_code ?? "not reported"}${j.exit_code === null ? "" : j.exit_from === "job" ? " (from its JOB-EXIT line)" : " (from the build)"}; job log ${j.log_coverage}; image ${j.image_deleted ? "deleted" : "kept"}.`,
+  ];
+  if (j.result?.length)
+    out.push(
+      `Result lines (JOB-RESULT${j.result_omitted ? `; ${j.result_omitted} earlier left out` : ""}):`,
+      ...j.result.map((l: string) => `    ${l}`),
+    );
+  // A failing test prints its output before the builder's error line.
+  else if (j.log_tail?.length)
+    out.push(
+      "No JOB-RESULT lines; last log lines:",
+      ...j.log_tail.map((l: string) => `    ${l}`),
+    );
+  return out;
+}
+
 /** deploy_app, update_app, build_image, start/stop and get_deployment(deployment_id). */
 export function deployment(r: any) {
   const running = r.execution === "background" || r.status === "building";
@@ -200,10 +220,11 @@ export function deployment(r: any) {
   const f = r.failure;
   const lines: (string | undefined | false)[] = [
     `Deployment ${r.deployment_id} (${val(r.operation)}): ${r.status}${elapsed ? `, ${elapsed}` : ""}.`,
-    r.operation === "build"
+    r.operation === "build" || r.operation === "job"
       ? `Project ${val(r.project_id)}.`
       : `Project ${val(r.project_id)}; application ${r.application_name ? `${r.application_name} ` : ""}(application_id: ${r.application_id ?? "not created yet"}).`,
     r.message,
+    ...jobLines(r.job),
   ];
   const svcs: any[] = r.services ?? [];
   if (svcs.length) {
@@ -245,10 +266,10 @@ export function deployment(r: any) {
     );
     if (f.diagnostics?.length) {
       lines.push(
-        `Errors from the ${f.stage === "build" ? "build" : "service"} log (${f.diagnostics_found} found${f.diagnostics_omitted ? `, ${f.diagnostics_omitted} left out` : ""}):`,
+        `Errors from the ${["build", "job"].includes(f.stage) ? "build" : "service"} log (${f.diagnostics_found} found${f.diagnostics_omitted ? `, ${f.diagnostics_omitted} left out` : ""}):`,
         ...f.diagnostics.map((l: string) => `    ${l}`),
       );
-    } else if (f.log_tail?.length)
+    } else if (f.log_tail?.length && !r.job)
       lines.push(
         "Last log lines:",
         ...f.log_tail.slice(-20).map((l: string) => `    ${l}`),

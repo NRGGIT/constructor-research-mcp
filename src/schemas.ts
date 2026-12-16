@@ -78,6 +78,12 @@ const build = z
       ),
     name: name.optional(),
     ephemeral_build_disk_size_gb: storage,
+    archive: z
+      .boolean()
+      .optional()
+      .describe(
+        "Upload local_path as one tar file, for thousands of files. See guide files.",
+      ),
   })
   .refine(
     (b) => !!b.dockerfile || !!b.local_path,
@@ -86,6 +92,10 @@ const build = z
   .refine(
     (b) => !b.remote_path || !!b.local_path,
     "remote_path is only used with local_path.",
+  )
+  .refine(
+    (b) => !b.archive || !!b.local_path,
+    "archive is only used with local_path.",
   );
 const wait = z
   .number()
@@ -116,6 +126,13 @@ export const buildInput = z.strictObject({
   ephemeral_build_disk_size_gb: storage,
   request_id: requestId,
   wait_seconds: wait,
+});
+/** run_job as the engine takes it: a Dockerfile on a disk. */
+export const jobInput = buildInput.extend({
+  keep_image: z
+    .boolean()
+    .default(false)
+    .describe("Keep the image after the job."),
 });
 export const listInput = z.strictObject({
   project_id: id,
@@ -436,4 +453,23 @@ export const syncFilesInput = z.strictObject({
     .describe(
       "Needed only when existing files would be replaced: the first call returns the list for the user to approve once; repeat with confirm=true.",
     ),
+});
+/** run_job as agents call it. */
+export const jobTool = z.strictObject({
+  project_id: id.optional(),
+  desk_url: deskUrl.optional(),
+  name: serviceName
+    .max(24)
+    .default("tests")
+    .describe("Short job name; its image is job-<name>."),
+  build,
+  keep_image: jobInput.shape.keep_image,
+  confirm: z
+    .boolean()
+    .default(false)
+    .describe(
+      "Set after the user approved the files listed by confirm_required.",
+    ),
+  request_id: requestId,
+  wait_seconds: wait,
 });

@@ -5,7 +5,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { resolve } from "node:path";
 import { platform, KEY, P, D } from "./platform.js";
 
-test("stdio exposes fifteen tools (no sign-in) and executes discovery, validation and image listing without stdout noise", async () => {
+test("stdio exposes sixteen tools (no sign-in) and executes discovery, validation and image listing without stdout noise", async () => {
   const f = await platform();
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -40,6 +40,7 @@ test("stdio exposes fifteen tools (no sign-in) and executes discovery, validatio
       "list_files",
       "list_images",
       "move_path",
+      "run_job",
       "start_app",
       "stop_app",
       "sync_files",

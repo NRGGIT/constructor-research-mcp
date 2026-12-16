@@ -1,5 +1,7 @@
 # Constructor Research MCP
 
+> **0.8.0:** tests and other one-off tasks run with `run_job`: an image build whose `RUN` steps do the work. Its log is the result (the exit code, `JOB-RESULT` lines), it takes no running-service place, and its image is deleted afterwards. `build.archive` uploads a folder with thousands of files as one tar file. Agents are told less up front: core instructions under 2,000 characters, short tool descriptions, and a `guide` tool with the rest by topic. Results are text only (`CONSTRUCTOR_STRUCTURED_CONTENT=1` adds `structuredContent` for programs). Parallel agents no longer block each other: each deployment has its own lock. `stop_app` with `deployment_id` cancels a deployment that is still waiting or building. Later deployments from the same local folder replace the MCP's own copies without asking. The wait command returns within 9 minutes. Volumes take 1 to 2000 GB. Short base-image names and out-of-memory builds are named and not retried.
+
 > **0.7.0:** services stop by themselves when their run time ends (Constructor's `run_duration`: 2h, 6h, 12h, 24h, 3d or unlimited; 6h by default; a trial owner only up to 12h). Results say when each service stops, which run times the owner's plan allows, and when a stopped service's run time ran out. `deploy_app`, `update_app` and `start_app` take `run_duration`; `update_app` with only `application_id` and `run_duration` changes the run time without rebuilding or restarting. The project owner may run only a few services at a time (3 on trial, 10 otherwise by default; support can change it): a deployment that would exceed the limit waits as `running_limit` before building, lists what runs (soonest to stop first) and the options to offer the user, and continues once a place is free. A service that is still starting is waited for instead of stopped. With no hardware named, the project's default hardware is used; a trial owner gets only options available on trial.
 >
 > **0.6.7:** every result's text carries what an agent acts on, for clients that show only text (OpenCode): project, application and service IDs, statuses, volumes and public URLs; per build its status, elapsed time, log coverage and step durations; on failure every error found in the whole kept build log, its cause (compile, transient, unknown), and whether each service runs the image this deployment built. A compile error is no longer rebuilt automatically. `update_app` without `project_id` finds the project from `application_id` when exactly one project has it. Lines written together with one timestamp are no longer dropped from kept logs, and secrets are masked in them. Includes 0.6.6 (IDs in the discovery and waiter text), which was not published. A beta (`@beta`, 0.6.7-beta.0 was the first) keeps its agents on `beta`.
@@ -107,26 +109,27 @@ Codex starts MCP servers with only a few variables (`HOME`, `PATH`, …). Its en
 
 `CONSTRUCTOR_LOCAL_DESK=0` turns this off.
 
-## Fifteen tools
+## Sixteen tools
 
-| Tool                     | Agent's task                                                                                    |
-| ------------------------ | ----------------------------------------------------------------------------------------------- |
-| `deploy_app`             | Describe all services in one request, or resume that deployment with overrides.                 |
-| `update_app`             | Describe selected changes/additions; the MCP builds and restarts affected services.             |
-| `start_app` / `stop_app` | Start or stop all or selected services of an application, or the services a deployment started. |
-| `delete_resources`       | Delete applications, single services or images; lists them first, deletes with `confirm:true`.  |
-| `get_deployment`         | Map all deployments, inspect a project or app, or wait for background execution.                |
-| `get_logs`               | Last 10–500 lines of a build or service log (see "Logs").                                       |
-| `build_image`            | Build an image independently when needed.                                                       |
-| `list_images`            | List image IDs, Dockerfiles and native build statuses.                                          |
-| `list_files`             | List a disk's files and folders; `recursive:true` walks subfolders.                             |
-| `create_folder`          | Create a disk folder, including missing parents.                                                |
-| `sync_files`             | Upload new and changed files; asks once before replacing existing files.                        |
-| `move_path`              | Rename or move files/folders in one batch, approved once; never overwrites.                     |
-| `delete_path`            | Delete files/folders in one batch; reports first, deletes only with `confirm:true`.             |
-| `guide`                  | Rules and how-tos on one topic (Dockerfile, volumes, waiting, running limit, …), on demand.     |
+| Tool                     | Agent's task                                                                                         |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `deploy_app`             | Describe all services in one request, or resume that deployment with overrides.                      |
+| `update_app`             | Describe selected changes/additions; the MCP builds and restarts affected services.                  |
+| `start_app` / `stop_app` | Start or stop all or selected services of an application, or the services a deployment started.      |
+| `delete_resources`       | Delete applications, single services or images; lists them first, deletes with `confirm:true`.       |
+| `get_deployment`         | Map all deployments, inspect a project or app, or wait for background execution.                     |
+| `get_logs`               | Last 10–500 lines of a build or service log (see "Logs").                                            |
+| `build_image`            | Build an image independently when needed.                                                            |
+| `run_job`                | Run tests or a one-off task as an image build; its log is the result (see "Tests and one-off jobs"). |
+| `list_images`            | List image IDs, Dockerfiles and native build statuses.                                               |
+| `list_files`             | List a disk's files and folders; `recursive:true` walks subfolders.                                  |
+| `create_folder`          | Create a disk folder, including missing parents.                                                     |
+| `sync_files`             | Upload new and changed files; asks once before replacing existing files.                             |
+| `move_path`              | Rename or move files/folders in one batch, approved once; never overwrites.                          |
+| `delete_path`            | Delete files/folders in one batch; reports first, deletes only with `confirm:true`.                  |
+| `guide`                  | Rules and how-tos on one topic (Dockerfile, volumes, waiting, running limit, …), on demand.          |
 
-No special clone/new-instance workflow is implemented. The fifteen tools use the same standard MCP transport across harnesses.
+No special clone/new-instance workflow is implemented. The sixteen tools use the same standard MCP transport across harnesses.
 
 ## Where to act: the desk link
 
@@ -237,7 +240,7 @@ With `image`, the MCP first looks for it in the project (by `reference` or name)
 - **No project/disk:** omit `project_id` and pass `project_name`; the MCP creates the project, switches deployment on and uses or creates its desk (see "Where to act").
 - **Files absent:** `needs_upload` lists disks and Dockerfile paths. Upload with `sync_files` (or manually), then call `get_deployment` with `deployment_id` and `files_uploaded:true`.
 
-Before any build, the MCP reads each Dockerfile from its disk. A missing one returns `dockerfile_missing` and nothing is created. When every build's Dockerfile is present, the upload pause is skipped. The MCP also returns `dockerfile_warnings` (in `message` too) for: a name other than `Dockerfile`/`<name>.dockerfile`, no `FROM`, no `EXPOSE` or a service port that is not exposed, an app that listens on `localhost`/`127.0.0.1` (`--host`, `--bind`, `HOST=` in `ENV`/`CMD`/`ENTRYPOINT`), a URL to `localhost` in `ENV` (another service should be a reference; `RUN` and `CMD` may use `localhost` for a process inside the same container, such as a test database), a base image with a short name (`FROM axllent/mailpit`: the builder may not resolve it, so write `docker.io/axllent/mailpit`), a docker-compose file next to the Dockerfile, compose-style default hosts in `ENV` (`http://cerbos:3592`, `temporal:7233`), an `ENTRYPOINT`/`CMD` script copied from the build context with no `chmod` (files uploaded to a desk lose the executable bit, so such a container exits before printing anything), and `listen [::]` in an nginx `.conf`/`.template` the Dockerfile copies (nginx exits where the cluster has no IPv6). The same rules are in the `guide` tool (topic `dockerfile`), which the agent reads before writing a Dockerfile. An existing project with a conflicting name requires an explicit ID; the MCP does not guess.
+Before any build, the MCP reads each Dockerfile from its disk. A missing one returns `dockerfile_missing` and nothing is created. When every build's Dockerfile is present, the upload pause is skipped. The MCP also returns `dockerfile_warnings` (in `message` too) for: a name other than `Dockerfile`/`<name>.dockerfile`, no `FROM`, no `EXPOSE` or a service port that is not exposed, an app that listens on `localhost`/`127.0.0.1` (`--host`, `--bind`, `HOST=` in `ENV`/`CMD`/`ENTRYPOINT`), a URL to `localhost` in `ENV` (another service should be a reference; `RUN` and `CMD` may use `localhost` for a process inside the same container, such as a test database), a base image with a short name (`FROM axllent/mailpit`: the builder may not resolve it, so write `docker.io/axllent/mailpit`), a docker-compose file next to the Dockerfile, compose-style default hosts in `ENV` (`http://cerbos:3592`, `temporal:7233`), an `ENTRYPOINT`/`CMD` script copied from the build context with no `chmod` (files uploaded to a desk lose the executable bit, so such a container exits before printing anything), and `listen [::]` in an nginx `.conf`/`.template` the Dockerfile copies (nginx exits where the cluster has no IPv6). A `run_job` image serves nothing, so it is checked only for its name, `FROM` and short base-image names. The same rules are in the `guide` tool (topic `dockerfile`), which the agent reads before writing a Dockerfile. An existing project with a conflicting name requires an explicit ID; the MCP does not guess.
 
 ## Resume with a replacement image
 
@@ -295,6 +298,24 @@ The project owner may run only a limited number of services at a time, across al
 - **Continuing.** `get_deployment` with the deployment ID checks again and continues where it stopped; with `wait_seconds` it keeps checking (every 10 s) until a place is free or the time is up, so an agent without a user waits with few calls. The wait command exits `5` on `running_limit`.
 - **Without a user** (a background thread, a job): the agent reports the pause to whoever started it and waits; it still stops nothing nobody chose.
 
+## Tests and one-off jobs
+
+`run_job` runs a test suite or another one-off task as an image build. The Dockerfile's `RUN` steps do the work, and the build log is the result. It needs `desk_url` or `project_id`, and takes `build` like a service of `deploy_app` (`local_path`, `dockerfile`, `archive`). Inside a desk, it defaults to that desk. The image is named `job-<name>` (`name` defaults to `tests`). No application or service is created, so a job takes no place under the owner's running limit. It runs in the background like a deployment, with the same `deployment_id`, wait command and `get_deployment`. A job ends as `succeeded` or `failed` and is never rebuilt automatically:
+
+- a `RUN` step that fails ends the build: the exit code comes from the builder's `exit status N` line, and the errors and last log lines are listed;
+- a step that ends with `echo "JOB-EXIT: $?"` keeps the build green and reports its own exit code, so results come back even when tests fail;
+- lines printed as `JOB-RESULT: <text>`, or between `JOB-RESULT-BEGIN` and `JOB-RESULT-END`, are returned as the result: the last 200, at most 8,000 characters. With none, the last 20 log lines are shown. Only the last 2,000 log lines are kept, so a summary belongs at the end;
+- the image is deleted once its log is read, unless `keep_image: true`. The log stays readable with `get_logs`.
+
+A job runs on the image builder, so `hardware` does not apply; `ephemeral_build_disk_size_gb` sets its disk. Not verified on live Constructor yet:
+
+- the builder's CPU and memory;
+- whether a long job's build log arrives complete;
+- whether deleting a job's image always succeeds;
+- whether `COPY --from` an `ADD`-unpacked scratch stage builds the same on Constructor's builder as it does locally.
+
+Builds have no layer cache today, so every job runs its tests again. If Constructor adds a cache, an unchanged test step could be skipped. A result with exit code 0 and no test output should then be read as "did not run", and the `test_jobs` guide topic says so.
+
 ## Build and start reliability
 
 Learned from live runs (28 Oct 2026):
@@ -330,7 +351,7 @@ The agent reads only the text of a tool result. The MCP sends no `structuredCont
 What an agent is told up front is kept short: the server instructions hold only the core rules (under 2,000 characters; Claude Code cuts longer ones at about 4,100), each tool description is under 400 characters, and everything else is in the `guide` tool, by topic, read when a task or result names it. Each rule is written in one place (`src/guide.ts`); a test fails if a sentence repeats across instructions, descriptions and topics.
 
 - `get_deployment` with no arguments: every project with deployment on, each application with `application_id`, each service with `service_id`, status, `image_id`, volumes and public URL, and how to call `update_app`. With `project_id` or `desk_url`: the same for one project, plus desks and images.
-- Deployments (`deploy_app`, `update_app`, `build_image`, `start_app`, `stop_app`, `get_deployment` with `deployment_id`, the wait command): status and elapsed time (`running for` or `took`), project and application IDs, each service with its ID, status, the image it runs (and whether that is the image this deployment attempted), volumes, public URL and readiness answer; each build with image ID, status, log coverage and the build steps with their durations; earlier failed attempts with cause and what the MCP did; the failure with its errors; the next step.
+- Deployments (`deploy_app`, `update_app`, `build_image`, `run_job`, `start_app`, `stop_app`, `get_deployment` with `deployment_id`, the wait command): status and elapsed time (`running for` or `took`), project and application IDs, each service with its ID, status, the image it runs (and whether that is the image this deployment attempted), volumes, public URL and readiness answer; each build with image ID, status, log coverage and the build steps with their durations; earlier failed attempts with cause and what the MCP did; the failure with its errors; for a job, its exit code, where it came from and its result lines; the next step.
 - A value Constructor did not return reads `unavailable`. Long lists are cut with a count; a text is at most 12,000 characters.
 
 What Constructor does not report, and the MCP therefore cannot show: build start and end times (elapsed time is counted from the request; build age from the image's `created_at`), build stages (image pull, compile, push, rollout; the step durations come from the timestamps of the kept log lines and include pulling a step's base image), build attempt IDs separate from image IDs, and when a service changed image. A build log the MCP did not follow while the build ran is gone (Constructor answers "not found" after the build).
@@ -388,13 +409,15 @@ The tools use the disk's WebDAV storage (`/api/platform-storage/desks/{disk}/dav
 - compares each local file with the disk by size, then by the server's SHA-256 checksum; only new and changed files are sent, and nothing is deleted;
 - uploads new files and creates folders without asking; if existing files would be replaced, it uploads nothing and returns `confirm_required` with the whole plan, to be approved once and repeated with `confirm:true`; `dry_run:true` only previews;
 - uploads each file to a temporary file in `.rolos-temp/`, in 4 MB chunks (the server rejects single requests above about 9 MB), then moves it into place and verifies the checksum; a file that did not land intact is replaced by the next call without asking, and one that landed late counts as uploaded;
-- `build.local_path` in `deploy_app`/`update_app` uploads into a folder the MCP creates and marks (`.constructor-research-mcp`, naming the local folder by a hash): later deployments from the same local folder replace changed files there without asking. A folder that existed before asks once; after the user's yes it is marked too. `sync_files` always asks;
+- `build.local_path` in `deploy_app`, `update_app` or `run_job` uploads into a folder the MCP creates and marks (`.constructor-research-mcp`, naming the local folder by a hash): later deployments from the same local folder replace changed files there without asking. A folder that existed before asks once; after the user's yes it is marked too. `sync_files` always asks;
 - reuses the disk listing of the previous call when the same upload is repeated within two minutes after `in_progress`;
 - skips `.git`, `node_modules`, `.env`, `.venv`, `__pycache__`, `.DS_Store`, symlinks, files over 100 MB, and any `exclude` patterns;
 - reports a conflict, and does nothing, when a file would replace a folder or the other way round;
 - stops starting new files after about 25 seconds and returns `in_progress`; repeating the same call continues, because finished files compare as unchanged.
 
 A local folder's contents go into `remote_path`; a single file keeps its name. `local_path` must be absolute.
+
+`build.archive: true` uploads a build folder as one file, for folders with thousands of files (`sync_files` takes at most 2,000). The MCP packs the folder that holds the Dockerfile into `context.tar` under the system temp folder. The tar is deterministic (sorted, mtime 0), so an unchanged folder uploads nothing the next time. It keeps file modes and leaves out the same files as an upload: the always-skipped names, `.dockerignore` matches and symlinks. It is at most 100 MB. Next to the tar goes a rewritten Dockerfile: its first stage is `FROM scratch AS mcp-context` with `ADD context.tar /`, which unpacks it. Every `COPY`/`ADD` without `--from` becomes `COPY --from=mcp-context` with the source rooted at `/`. A numbered `--from=N` moves up by one, a `RUN --mount=type=bind` without `from=` reads the stage, and `ADD` of a URL is left alone. The one difference from a plain build: `ADD` of a local `.tar`/`.zip` copies it without unpacking. The disk gets only the tar and that Dockerfile. Inside a desk, `archive` is ignored (nothing is uploaded there).
 
 `move_path` takes every rename/move for a request as `moves: [{from, to}]`. Without `confirm` it returns `confirm_required` with the moves and any that cannot be done (missing source, taken destination, folder into itself); with `confirm:true` it performs them (WebDAV `MOVE` with `Overwrite: F`). It never overwrites; the destination's parent folder must already exist.
 

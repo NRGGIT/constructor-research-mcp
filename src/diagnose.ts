@@ -269,3 +269,63 @@ export function outOfMemory(lines: string[]) {
     ? `The log shows it ran out of memory (${hit.trim().slice(0, 120)}): set hardware.ram_gb higher. See guide hardware.`
     : undefined;
 }
+
+/** Lines a job prints to report its result; the MCP returns them in full (bounded). */
+const RESULT_LINE = /^JOB-RESULT:\s?(.*)$/;
+const RESULT_BEGIN = /^JOB-RESULT-BEGIN\b/;
+const RESULT_END = /^JOB-RESULT-END\b/;
+/** The job's own exit code, for a Dockerfile that keeps the build green: echo "JOB-EXIT: $?". */
+const JOB_EXIT = /^JOB-EXIT:\s*(\d+)\s*$/;
+/** buildah/docker: the exit status of the step that failed. */
+const STEP_EXIT = /\bexit (?:status|code):? (\d+)\b/i;
+
+export interface JobResult {
+  /** 0 when the build succeeded and no JOB-EXIT said otherwise; null when unknown. */
+  exit_code: number | null;
+  /** Where the exit code came from. */
+  exit_from: "job" | "build";
+  /** Lines the job marked with JOB-RESULT: or between JOB-RESULT-BEGIN and JOB-RESULT-END. */
+  result: string[];
+  /** Marked lines left out to keep the result short. */
+  result_omitted: number;
+}
+
+/**
+ * What a job printed in its build log: its marked result lines and its exit code. A job
+ * whose step fails ends the build with "exit status N"; a job that must report results even
+ * when tests fail ends its step with echo "JOB-EXIT: $?" and keeps the build green.
+ */
+export function jobResult(
+  lines: string[],
+  built: boolean,
+  { max = 200, chars = 8000 } = {},
+): JobResult {
+  const plain = lines.map((l) => text(l).trimEnd());
+  const marked: string[] = [];
+  let open = false;
+  let own: number | undefined;
+  let step: number | undefined;
+  for (const l of plain) {
+    const t = l.trim();
+    const exit = JOB_EXIT.exec(t);
+    if (exit) own = Number(exit[1]);
+    const failed = STEP_EXIT.exec(t);
+    if (failed) step = Number(failed[1]);
+    if (RESULT_BEGIN.test(t)) open = true;
+    else if (RESULT_END.test(t)) open = false;
+    else if (open) marked.push(l);
+    else {
+      const m = RESULT_LINE.exec(t);
+      if (m) marked.push(m[1]);
+    }
+  }
+  // The last lines matter most when there are too many.
+  let kept = marked.slice(-max);
+  while (kept.join("\n").length > chars) kept = kept.slice(1);
+  return {
+    exit_code: own ?? (built ? 0 : (step ?? null)),
+    exit_from: own === undefined ? "build" : "job",
+    result: kept,
+    result_omitted: marked.length - kept.length,
+  };
+}

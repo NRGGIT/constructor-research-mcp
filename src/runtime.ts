@@ -5,6 +5,7 @@ import { ToolError } from "./api.js";
 import { waitCommand } from "./config.js";
 import {
   buildInput,
+  jobInput,
   deployInput,
   updateInput,
   lifecycleInput,
@@ -81,6 +82,10 @@ export class DeploymentRuntime {
   async buildImage(raw: unknown) {
     const i = buildInput.parse(raw);
     return this.execute(() => this.engine.buildImage(i), i.wait_seconds);
+  }
+  async job(raw: unknown) {
+    const i = jobInput.parse(raw);
+    return this.execute(() => this.engine.runJob(i), i.wait_seconds);
   }
   async lifecycle(kind: "start" | "stop", raw: unknown) {
     const i = lifecycleInput.parse(raw);
@@ -273,6 +278,7 @@ export class DeploymentRuntime {
       replaced: op.replaced,
       volumes_to_wipe: op.volumes_to_wipe,
       failure: op.failure,
+      ...(op.job ? { job: op.job } : {}),
       updated_at: op.updated_at,
       execution: terminal.has(op.status)
         ? "finished"
@@ -281,6 +287,7 @@ export class DeploymentRuntime {
           : "background",
       next_action: nextAction(op.status, {
         final: terminal.has(op.status),
+        job: op.kind === "job",
         wait: waitCommand(this.engine.api.config, [op.id]),
       }),
     };

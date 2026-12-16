@@ -15,7 +15,7 @@ import type { Config } from "./config.js";
 import { ToolError } from "./api.js";
 export interface Operation {
   id: string;
-  kind: "deploy" | "update" | "build" | "start" | "stop";
+  kind: "deploy" | "update" | "build" | "start" | "stop" | "job";
   endpoint: string;
   input: any;
   status: string;
@@ -54,6 +54,14 @@ export interface Operation {
   plan?: "trial" | "paid";
   /** Set while the deployment waits for a free place under the owner's running-services limit. */
   limit?: RunningLimit;
+  /** A job's outcome, read from its build log when the build ended. */
+  job?: import("./diagnose.js").JobResult & {
+    /** Whether the image built: a failed build is a failed RUN step or a broken Dockerfile. */
+    built: boolean;
+    image_deleted?: boolean;
+    log_coverage: string;
+    log_tail: string[];
+  };
   /** A deployment this stop cancelled before stopping its services. */
   cancelled?: string;
   /** Earlier deployments of the same application this one replaced. */

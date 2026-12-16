@@ -96,5 +96,8 @@ export function resolveDeskUrl(
         ? { ...s, build: { ...s.build, desk_id: at.desk_id } }
         : s,
     );
+  // run_job: one build, on the linked desk unless it names another.
+  if (scope === "deploy" && rest.build && !rest.build.desk_id)
+    rest.build = { ...rest.build, desk_id: at.desk_id };
   return rest;
 }
