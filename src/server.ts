@@ -12,10 +12,15 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { LogFollower, type LogKind } from "./logs.js";
 
-const RULES =
-  "Dockerfile rules: one Dockerfile per service named Dockerfile or <name>.dockerfile; docker-compose is not supported. The Dockerfile must build everything itself; no separate setup script the user runs before the build. The app listens on 0.0.0.0 on a fixed port; only one port per service can be public. Services reach each other through internal references (bare host:port by default, http:// only when scheme is set), never localhost; do not bake compose-style fallback hosts (http://db:5432) into ENV. Files uploaded to a desk lose the executable bit: RUN chmod 0755 any entrypoint script you COPY. In nginx configs use only the IPv4 listen line. A volume belongs to one service; services cannot share a volume. Volume data survives restarts and image changes but is wiped if the service is deleted or the volume is removed or changed. The build context is the folder containing the Dockerfile, exactly like a local docker build in that folder. Test the image locally (docker build/run) before uploading.";
 import { located, resolveDeskUrl, type Scope } from "./location.js";
-import { deskInstructions, diskPath } from "./desk.js";
+import { diskPath } from "./desk.js";
+import {
+  core,
+  DESCRIPTION_BUDGET,
+  guide,
+  guideInput,
+  TOPIC_NAMES,
+} from "./guide.js";
 
 /** Tools whose project and desk default to the desk the MCP runs inside. */
 const DESK_DEFAULT = new Set([
@@ -38,7 +43,7 @@ import {
   listInput,
   deployInput,
   updateInput,
-  lifecycleInput,
+  lifecycleTool,
   deleteInput,
   getInput,
   logsInput,
@@ -310,21 +315,9 @@ async function main() {
         }
       : result;
   };
-  /** Inside a desk, the agent edits its files in place instead of asking for a desk link. */
-  const withDesk = (text: string) =>
-    config.localDesk
-      ? text.replace(
-          /Where to act: use the project or desk the user named.*?is created for the app\. /,
-          deskInstructions(config.localDesk) + " ",
-        )
-      : text;
   const server = new McpServer(
     { name: "constructor-research", version: VERSION },
-    {
-      instructions: withDesk(
-        `Access: the MCP works with one Constructor and the user's personal access key for it, set up outside the chat. When a tool returns needs_key, pass its instructions on to the user; never ask for the key in the chat. Never read the key file or call Constructor's API yourself (curl, scripts): everything goes through these tools, and if they cannot do something, tell the user. Where to act: use the project or desk the user named, now or earlier in the conversation; a desk link (the browser address of a desk, with /projects/<project>/desks/<desk>) goes in desk_url. Do not pick an existing project yourself. When the user named none, do not ask: call deploy_app with project_name, a short name (one to three words, from the app), and the MCP creates a new project with deployment on; tell the user a new Constructor project with that name is created for the app. Given a project only (project_id), the MCP uses its only desk, or creates one for a deploy when there is none; when the project has several desks it returns desk_choice_required with their names and links: ask the user which one. Ask the user only before replacing, renaming or deleting files on a disk, once per request for the whole list (the tools return confirm_required); creating folders and uploading new files need no question. ${RULES} For a local app, pass build.local_path (the folder with the Dockerfile) and deploy_app uploads it first. A service can also take image: a public registry reference (repo:tag) that runs unchanged. The MCP uses the copy in the project when there is one (list_images shows source and reference), otherwise adds it to the project as an external image, with no desk and no build; if Constructor refuses it (image_refused), tell the user the reason. Hardware: leave it out; the default is used. Set hardware minimums only when the app cannot run without a GPU or a lot of RAM. Use deploy_app/update_app once for the WHOLE application. The MCP builds, resolves service URLs, configures and starts services in the background. IDs are automatic. To wait, run the wait command that next_action names (with a shell), or call get_deployment(wait_seconds=45) again until it is finished; never perform the deployment steps yourself. Never end the turn while a deployment the user asked for is still running. When the user asks to deploy or build, wait until the deployment is finished before answering, then give the public URL or what failed. On failure, tell the user the failed stage/service and the errors the result lists (taken from the whole kept log, with how much of it was captured); get_logs shows more. Run time: every service stops by itself when its run_duration ends, counted from each start (new services: 6h). A trial owner can choose 2h, 6h or 12h; other owners also 24h, 3d or unlimited. When the user said how long the app should stay up, pass run_duration; otherwise deploy with the default and tell the user when the app stops and which longer run times their plan allows (results list them). update_app with application_id and run_duration changes only the run time (no rebuild, no restart); start_app starts a stopped service again. Running limit: the project owner may run only a few services at a time (3 on trial, 10 otherwise by default; Constructor support can change it). When a deployment returns running_limit, tell the user what is running and offer the options it lists; stop nothing the user did not choose. Do not use browser or debugging tools. To remove applications, services or images, use delete_resources (it asks the user first). For source files: sync_files to the desk before building (the MCP checks each Dockerfile on the disk and reports warnings); after a needs_upload pause, sync and call get_deployment with files_uploaded=true. Started is not readiness.`,
-      ),
-    },
+    { instructions: core(config.localDesk) },
   );
   const register = (
     name: string,
@@ -335,6 +328,8 @@ async function main() {
     budget = 20000,
     scope?: Scope,
   ) => {
+    if (description.length > DESCRIPTION_BUDGET)
+      throw new Error(`The description of ${name} is too long.`);
     const here =
       config.localDesk && DESK_DEFAULT.has(name) ? config.localDesk : undefined;
     if (scope && scope !== "deploy") schema = located(schema, scope, !!here);
@@ -359,6 +354,12 @@ async function main() {
                   // Inside a desk, a call that names no other desk acts on it.
                   here &&
                     !args?.desk_url &&
+                    // A deployment names its own project.
+                    !(
+                      scope === "deploy" &&
+                      args?.deployment_id &&
+                      !args?.services
+                    ) &&
                     (!args?.project_id || args.project_id === here.projectId) &&
                     (!args?.desk_id || args.desk_id === here.deskId)
                     ? {
@@ -383,16 +384,15 @@ async function main() {
             return fn(at);
           });
           return {
-            content: [
-              {
-                type: "text" as const,
-                text: render(result),
-              },
-            ],
-            // A preformatted text (build logs) is not repeated in structuredContent.
-            structuredContent: result.text
-              ? { ...result, text: undefined }
-              : result,
+            content: [{ type: "text" as const, text: render(result) }],
+            // Only for programs that ask for it; agents' clients would show it instead of the text.
+            ...(config.structuredContent
+              ? {
+                  structuredContent: result.text
+                    ? { ...result, text: undefined }
+                    : result,
+                }
+              : {}),
           };
         } catch (err) {
           const result =
@@ -416,8 +416,8 @@ async function main() {
                   };
           return {
             isError: true,
-            content: [{ type: "text" as const, text: JSON.stringify(result) }],
-            structuredContent: result,
+            content: [{ type: "text" as const, text: render(result) }],
+            ...(config.structuredContent ? { structuredContent: result } : {}),
           };
         }
       },
@@ -425,7 +425,7 @@ async function main() {
   };
   register(
     "build_image",
-    "Build a disk Dockerfile. IDs are generated automatically; omit build storage for the default. Waits up to wait_seconds (default 20), then continues in the background. Check get_deployment for the result. The Dockerfile rules in deploy_app apply.",
+    "Build one image from a Dockerfile on a desk's disk, without deploying it. Runs in the background; waits up to wait_seconds, then get_deployment shows the result. See guide dockerfile.",
     buildInput,
     checked((a) => runtime.buildImage(a), true),
     false,
@@ -434,7 +434,7 @@ async function main() {
   );
   register(
     "list_images",
-    "List images with native build statuses and Dockerfile paths. Optionally filter by disk. Compact results by default; detailed=true returns full image records.",
+    "List a project's images with their build status, source and Dockerfile path; desk_id filters by disk. detailed=true returns full records.",
     listInput,
     (a) => engine.listImages(a),
     true,
@@ -443,7 +443,7 @@ async function main() {
   );
   register(
     "list_files",
-    "List files and folders on a project disk (the Constructor desk's project folder). Non-recursive by default; recursive=true walks subfolders up to max_entries.",
+    "List files and folders on a desk's disk (the desk's project folder). recursive=true walks subfolders up to max_entries.",
     listFilesInput,
     (a) => files.list(a),
     true,
@@ -452,7 +452,7 @@ async function main() {
   );
   register(
     "create_folder",
-    "Create a folder on a project disk, including missing parent folders. Existing folders are left unchanged.",
+    "Create a folder on a desk's disk, with any missing parent folders. An existing folder is left unchanged.",
     createFolderInput,
     (a) => files.createFolder(a),
     false,
@@ -461,7 +461,7 @@ async function main() {
   );
   register(
     "sync_files",
-    "Upload a local file or folder to a project disk. Compares by size and SHA-256 and sends only new and changed files; never deletes. New files and folders upload without asking. If existing files would be replaced, nothing is uploaded and status is confirm_required: ask the user once for the whole list, then repeat with confirm=true. dry_run=true only previews. Skips .git, node_modules, .env, .venv, __pycache__, .DS_Store and files over 100 MB. If the result is in_progress, repeat the same call to continue.",
+    "Upload a local file or folder to a desk's disk without building. Sends only new and changed files and never deletes; replacing files needs confirm=true. On in_progress, repeat the same call. dry_run=true only previews. See guide files.",
     syncFilesInput,
     (a) => files.sync(a),
     false,
@@ -470,7 +470,7 @@ async function main() {
   );
   register(
     "move_path",
-    "Rename or move files/folders on a project disk. Send every move for the request in one call: without confirm it returns the list (confirm_required) for the user to approve once; repeat with confirm=true. Never overwrites; the destination parent folder must exist.",
+    "Rename or move files or folders on a desk's disk, every move of the request in one call. Without confirm=true it lists the moves for the user. Never overwrites; the destination's parent folder must exist.",
     movePathInput,
     (a) => files.move(a),
     false,
@@ -479,7 +479,7 @@ async function main() {
   );
   register(
     "delete_path",
-    "Delete files/folders (folders with all contents) on a project disk. Send every path for the request in one call: without confirm it returns what would be deleted (confirm_required) for the user to approve once; repeat with confirm=true. Cannot be undone.",
+    "Delete files or folders (with their contents) on a desk's disk, every path of the request in one call. Without confirm=true it lists what would be deleted. Cannot be undone.",
     deletePathInput,
     (a) => files.remove(a),
     false,
@@ -488,9 +488,7 @@ async function main() {
   );
   register(
     "deploy_app",
-    "Deploy the WHOLE app in one request: prepare project/disk, build or reuse all images, resolve internal/public service references, configure and start. Runs in the background. IDs are automatic. To resume a failure, send deployment_id and service overrides (for example replacement image_id); successful builds are preserved. On failure, failure.log_tail and get_logs show what the build or service printed. Services stop by themselves when their run time ends (run_duration; 6h when left out). If the project owner already runs as many services as allowed, the deployment waits as running_limit before building, with the options to offer the user." +
-      " " +
-      RULES,
+    "Deploy a whole new application in one call: upload (build.local_path), build or reuse images, link services, start them. Runs in the background; next_action says how to wait. To retry after a failure, send deployment_id and the changed services; successful builds are kept. See guide dockerfile, images, volumes, hardware.",
     deployInput,
     checked((a) => runtime.deploy(a)),
     false,
@@ -499,7 +497,7 @@ async function main() {
   );
   register(
     "update_app",
-    "Update/add selected services of an existing application in one request; preserve omitted settings. Needs project_id (or desk_url), application_id and services: get_deployment with no arguments lists every application with its project_id, application_id and service IDs (without project_id the MCP looks it up from application_id, only when one project has it). Name existing services by service_id or their current name; they keep their IDs and volumes. MCP handles builds, links and restarts in the background. Environment variables merge; supplied port/volume lists replace their lists. Resume a failed update using deployment_id and service overrides. To change only how long services run: application_id and run_duration without services (the whole app), or services with only name and run_duration; nothing is rebuilt or restarted. The Dockerfile rules in deploy_app apply.",
+    "Change or add services of an existing application in one call; omitted services and settings stay. Needs application_id (get_deployment with no arguments lists them). Services keep their IDs and volumes; environment variables merge; a supplied port or volume list replaces it. application_id with only run_duration changes the run time, without rebuild or restart.",
     updateInput,
     checked((a) => runtime.update(a)),
     false,
@@ -508,25 +506,25 @@ async function main() {
   );
   register(
     "start_app",
-    "Start all or selected services as one operation, for example after their run time ended. With run_duration, sets it on them first. MCP handles all requests. Waits up to wait_seconds (default 20); remaining execution continues in the background. If the project owner already runs as many services as allowed, it waits as running_limit with the options to offer the user. Started does not mean ready.",
-    lifecycleInput,
+    "Start all or the named services of an application (application_id, or deployment_id), e.g. after their run time ended; run_duration sets a new run time first. Over the owner's running limit it waits as running_limit. See guide running_limit.",
+    lifecycleTool,
     (a) => runtime.lifecycle("start", a),
     false,
     20000,
-    "project",
+    "deploy",
   );
   register(
     "stop_app",
-    "Stop all or selected services as one operation. MCP handles all requests. Waits up to wait_seconds (default 20); a service still starting is stopped once it runs. Stopped means stop requests accepted, not verified teardown.",
-    lifecycleInput,
+    "Stop all or the named services of an application (application_id), or the services a deployment started (deployment_id). Waits up to wait_seconds for Constructor to report them stopped; status stopping means it is still on the way. A stopped service frees its place under the running limit.",
+    lifecycleTool,
     (a) => runtime.lifecycle("stop", a),
     false,
-    20000,
-    "project",
+    25000,
+    "deploy",
   );
   register(
     "delete_resources",
-    "Delete applications (each with all its services), single services, or images of one project, in one call for the whole request. Without confirm it returns what would be deleted (confirm_required), with public URLs and volumes whose data is lost, for the user to approve once; repeat with confirm=true. An image a remaining service uses is kept. Unfinished deployments of affected applications are ended first. Cannot be undone.",
+    "Delete applications (with their services), single services or images of one project, everything of the request in one call. Without confirm=true it lists what would be lost (public URLs, volume data). An image a remaining service uses is kept. Cannot be undone.",
     deleteInput,
     (a) => engine.deleteResources(a),
     false,
@@ -535,7 +533,7 @@ async function main() {
   );
   register(
     "get_deployment",
-    "With deployment_id, observe/wait for background execution; the MCP owns execution. Each call waits up to wait_seconds (default 45, max 50); to wait longer, call again, as often as needed (a loop of get_deployment calls is fine), until execution is finished; do not answer the user while it is still in the background. Services carry status_changes and restarts_seen when the MCP saw the status change or a new container start. After sync_files (or manual upload) set files_uploaded=true; after a new key is saved, checking the job resumes it. With no arguments, returns the map of all deployments: every deployment-enabled project with its applications and services (names, native statuses, public URLs, ports). With desk_url or project_id, returns that project's desks, images, hardware and applications; add application_id for one application. resume=false observes only. Never returns environment-variable values.",
+    "With deployment_id: its state; waits up to wait_seconds for it to finish, so call again until it is. With no arguments: every application in every project, with IDs, statuses and public URLs. With project_id or desk_url: that project's desks, images, hardware options and applications. Never returns environment-variable values.",
     getInput,
     (a) => runtime.get(a),
     false,
@@ -544,7 +542,7 @@ async function main() {
   );
   register(
     "get_logs",
-    "Last lines (default 20, up to 500) of a build or service log: why a build or start failed, how far a long build got, what a starting service prints. Constructor serves logs only live: a build log while the build runs, a service log for its current container while it runs (both replayed from the start, then streamed). The MCP follows the builds it starts until they end, and the services it starts or shows for two hours after that (or after the last get_logs), and keeps their last 2000 lines on this machine for 14 days, so they stay readable after the build ends, the container restarts or the agent restarts; watched says when it followed. Anything else can be read only while it runs. When a new container starts, the lines of the one before stay, above a '--- new container' marker, and restarts_seen counts them: that answers whether a service keeps restarting and why. An empty service log on a running service usually means a crash loop.",
+    "Last lines (default 20, up to 500) of a build or service log, by image_id, service_id or deployment_id. Logs of the builds and services the MCP follows stay readable after the build ends or the container restarts. See guide logs.",
     logsInput,
     async (a) => {
       const i = logsInput.parse(a);
@@ -596,6 +594,13 @@ async function main() {
     true,
     20000,
     "deploy",
+  );
+  register(
+    "guide",
+    `Rules and how-tos on one topic, read when a task or result needs them: ${TOPIC_NAMES.join(", ")}.`,
+    guideInput,
+    async (a) => ({ text: guide(guideInput.parse(a).topic, config.localDesk) }),
+    true,
   );
   server.server.onclose = () => {
     void runtime.close();

@@ -4,7 +4,14 @@ import { PlatformApi, ToolError, segment as e } from "./api.js";
 import { StateStore, type Operation } from "./store.js";
 import type { FileManager } from "./files.js";
 import type { LogFollower } from "./logs.js";
-import { classify, clock, diagnostics, steps } from "./diagnose.js";
+import {
+  classify,
+  clock,
+  diagnostics,
+  outOfMemory,
+  steps,
+} from "./diagnose.js";
+import { nextAction, see } from "./guide.js";
 import {
   deployInput,
   updateInput,
@@ -19,10 +26,10 @@ import {
   type ServiceInput,
 } from "./schemas.js";
 
-export const RUNNING_LIMIT_NEXT =
-  "Tell the user that the owner runs as many services as they may, which services are running, and offer the options listed (running_limit.options); ask which one they want. Do not stop or delete anything the user did not choose. Once a place is free, call get_deployment with this deployment_id: the deployment continues where it stopped.";
 const NOTICE =
   "Start requested; application readiness is unverified. Initial small deployments usually take 1–2 minutes; updates often take tens of seconds. These are estimates.";
+/** How long a stop waits for Constructor to report its services stopped. */
+const STOP_WAIT_MS = 3 * 60 * 1000;
 export const terminal = new Set([
   "started",
   "stopped",
@@ -38,6 +45,11 @@ function silentHint(silent?: string[]) {
   if (!silent?.length)
     return "Usually the app is not listening on 0.0.0.0 on the service port, or it crashed on start. get_logs with this deployment_id shows what the services printed since they started.";
   return `${silent.join(", ")} printed nothing since starting: the container most likely exits before its first line and keeps restarting. Check, in this order: (1) the ENTRYPOINT/CMD script is not executable (files uploaded to a desk lose the executable bit; add RUN chmod 0755 <script>); (2) ENTRYPOINT/CMD names a path that does not exist in the image; (3) nginx has "listen [::]" and the cluster has no IPv6; (4) the app listens on 127.0.0.1 or another port. Fix the Dockerfile, sync it and run update_app for these services.`;
+}
+/** " <out-of-memory note>" when a service log shows one, else "". */
+function oom(lines: string[]) {
+  const note = outOfMemory(lines);
+  return note ? ` ${note}` : "";
 }
 function bad(message: string): never {
   throw new ToolError("invalid_input", message);
@@ -235,7 +247,7 @@ function runTimeView(plan?: "trial" | "paid") {
     owner_plan: plan ?? "unknown",
     allowed: allowedDurations(plan),
     default_for_new_services: DEFAULT_DURATION,
-    note: `Services stop by themselves when their run time ends, counted from each start (new services: ${DEFAULT_DURATION}).${plan ? "" : " Trial accounts allow only 2h, 6h or 12h."} Tell the user when the app stops and, if it should stay up longer, which run times are allowed. To change it: update_app with application_id and run_duration (no rebuild, no restart). start_app starts a stopped service again.`,
+    note: `Services stop by themselves when their run time ends, counted from each start (new services: ${DEFAULT_DURATION}). Tell the user when the app stops and which run times they may choose. ${see("run_time")}`,
   };
 }
 /** What the user can do when the owner's running-services limit is reached. */
@@ -245,7 +257,7 @@ function limitOptions(op: Operation) {
   const out: string[] = [];
   if (l.services.length)
     out.push(
-      `Stop ${over} running service${over > 1 ? "s" : ""} the user no longer needs (listed above): stop_app with its project_id, application_id and service_names. Then call get_deployment with deployment_id ${op.id}; this deployment continues where it stopped.`,
+      `The user chooses ${over} running service${over > 1 ? "s" : ""} they no longer need (listed above) to stop: stop_app with its project_id, application_id and service_names. Then get_deployment with deployment_id ${op.id} continues this deployment.`,
     );
   const soon = l.services.find(
     (s) => s.expires_at && Date.parse(s.expires_at) > Date.now(),
@@ -375,9 +387,14 @@ export class DeploymentEngine {
       return "fail";
     }
     // The same sources fail the same way: a second identical build only costs minutes.
-    if (cause.kind === "compile") {
-      attempt.next =
-        "not rebuilt automatically: the sources do not compile, and an identical rebuild fails the same way";
+    if (["compile", "memory", "image_name"].includes(cause.kind)) {
+      attempt.next = `not rebuilt automatically: ${
+        cause.kind === "compile"
+          ? "the sources do not compile"
+          : cause.kind === "memory"
+            ? "the build ran out of memory"
+            : "the base image name does not resolve"
+      }, and an identical rebuild fails the same way`;
       return "fail";
     }
     op.retried[key] = image.name ?? image.id;
@@ -475,9 +492,11 @@ export class DeploymentEngine {
     const why =
       cause.kind === "compile"
         ? `Cause: the sources do not compile${attempt?.next?.startsWith("not rebuilt automatically") ? "; not rebuilt automatically, because an identical rebuild fails the same way" : ""}.`
-        : cause.kind === "transient"
-          ? `Likely cause: ${cause.reason}.`
-          : `Cause unknown: ${cause.reason}.`;
+        : cause.kind === "memory" || cause.kind === "image_name"
+          ? `Cause: ${cause.reason}.`
+          : cause.kind === "transient"
+            ? `Likely cause: ${cause.reason}.`
+            : `Cause unknown: ${cause.reason}.`;
     const errors = found.lines.length
       ? ` failure.diagnostics has ${found.found} error${found.found === 1 ? "" : "s"} from the build log${found.omitted ? ` (${found.omitted} left out)` : ""}; failure.log_tail has its last lines.`
       : lines.length
@@ -487,7 +506,7 @@ export class DeploymentEngine {
   }
   /** Poll public URLs after start until they answer or readinessSeconds pass. */
   private async ready(op: Operation, appId: string) {
-    const seconds = this.api.config.readinessSeconds ?? 60;
+    const seconds = this.api.config.readinessSeconds ?? 120;
     if (!seconds) return true;
     // Services this deployment started; one whose run time alone changed was not restarted.
     const ids = Object.entries(op.services)
@@ -514,13 +533,13 @@ export class DeploymentEngine {
     if (Date.now() - op.readiness.since <= seconds * 1000) return false;
     // Not answering: services that printed nothing since start most likely exit before their first line.
     op.readiness.silent = [];
-    for (const [name, id] of Object.entries(op.services))
-      if (
-        ids.includes(id) &&
-        this.logs &&
-        !(await this.logs.peek(id, "service", 1))
-      )
-        op.readiness.silent.push(name);
+    op.readiness.oom = [];
+    for (const [name, id] of Object.entries(op.services)) {
+      if (!ids.includes(id) || !this.logs) continue;
+      const log = await this.logs.peek(id, "service", 200);
+      if (!log) op.readiness.silent.push(name);
+      else if (outOfMemory(log.lines)) op.readiness.oom.push(name);
+    }
     return true;
   }
   private root(project: string) {
@@ -626,7 +645,7 @@ export class DeploymentEngine {
       not_visible: Math.max(0, counts.running - visible.length),
       checked_at: new Date().toISOString(),
     };
-    op.message = `The owner of this project may run ${counts.limit} service${counts.limit === 1 ? "" : "s"} at a time${op.plan ? ` (${op.plan} account)` : ""}, and ${counts.running} ${counts.running === 1 ? "is" : "are"} running now; this deployment still has to start ${needed.length} (${needed.join(", ")}). It waits; nothing more was changed. Tell the user and offer the options listed; stop nothing the user did not choose.`;
+    op.message = `The owner of this project may run ${counts.limit} service${counts.limit === 1 ? "" : "s"} at a time${op.plan ? ` (${op.plan} account)` : ""}, and ${counts.running} ${counts.running === 1 ? "is" : "are"} running now; this deployment still has to start ${needed.length} (${needed.join(", ")}). It waits; nothing more was changed.`;
     await this.store.save(op);
     return this.view(op);
   }
@@ -1062,9 +1081,33 @@ export class DeploymentEngine {
     return this.submit("build", buildInput.parse(raw));
   }
   async lifecycle(kind: "start" | "stop", raw: unknown) {
-    const input = lifecycleInput.parse(raw);
+    const { deployment_id, ...input } = lifecycleInput.parse(raw);
     if (kind === "stop" && input.run_duration)
       bad("run_duration is for start_app; stop_app takes none.");
+    // A deployment names its project, application and the services it started.
+    if (deployment_id) {
+      const op = await this.store.load(deployment_id);
+      if (!op) bad("Deployment ID not found.");
+      if (!op.application_id || !op.project_id)
+        bad(
+          `Deployment ${deployment_id} has not created an application, so it runs no service.`,
+        );
+      if (input.project_id && input.project_id !== op.project_id)
+        bad("project_id does not match the project of this deployment.");
+      if (input.application_id && input.application_id !== op.application_id)
+        bad(
+          "application_id does not match the application of this deployment.",
+        );
+      const names = Object.keys(op.services);
+      input.project_id = op.project_id;
+      input.application_id = op.application_id;
+      input.service_names ??= names.length ? names : op.input?.service_names;
+    }
+    if (!input.application_id)
+      bad(
+        `${kind}_app needs application_id (get_deployment with no arguments lists them) or deployment_id.`,
+      );
+    input.project_id ??= await this.locateApplication(input.application_id);
     return this.submit(kind, input);
   }
   private async submit(kind: Operation["kind"], input: any) {
@@ -1600,7 +1643,7 @@ export class DeploymentEngine {
               : {}),
             logs_hint: `get_logs with service_id ${id} shows up to 500 lines.`,
           };
-          op.message = `${op.failure.stage} failed for ${op.failure.service}.${known ? ` ${err.message}` : ""} The last service log lines are in failure.log_tail (get_logs with the service ID shows up to 500).`;
+          op.message = `${op.failure.stage} failed for ${op.failure.service}.${known ? ` ${err.message}` : ""}${oom(log.lines)} The last service log lines are in failure.log_tail (get_logs with the service ID shows up to 500).`;
         }
       }
       await this.store.save(op);
@@ -1849,15 +1892,30 @@ export class DeploymentEngine {
         undefined,
         () => {
           done.push(s.id);
+          // A stop is finished when Constructor reports the services stopped (checked below).
           op.status =
-            done.length === requested.length
-              ? op.kind === "start"
-                ? "started"
-                : "stopped"
+            done.length === requested.length && op.kind === "start"
+              ? "started"
               : "applying";
         },
       );
       return this.view(op);
+    }
+    if (op.kind === "stop") {
+      const still = targets.filter((s: any) => s.status !== "stopped");
+      const list = still.map((s: any) => `${s.name} (${s.status})`).join(", ");
+      if (
+        still.length &&
+        Date.now() - Date.parse(op.created_at) < STOP_WAIT_MS
+      ) {
+        op.status = "stopping";
+        op.message = `Stop requested; Constructor still reports ${list}.`;
+        await this.store.save(op);
+        return this.view(op);
+      }
+      op.message = still.length
+        ? `Stop requested ${Math.round(STOP_WAIT_MS / 60000)} min ago, but Constructor still reports ${list}.`
+        : undefined;
     }
     op.status = op.kind === "start" ? "started" : "stopped";
     await this.store.save(op);
@@ -2347,7 +2405,7 @@ export class DeploymentEngine {
           ? `Started; the public URL answers (${names.map((n) => `${n} ${checks[n].url}: HTTP ${checks[n].status}`).join(", ")}).`
           : readiness === "no_public_url"
             ? "Started. No public port, so readiness was not checked over HTTP."
-            : `Started, but ${failing.map((n) => `${n} (${checks[n].url}: ${checks[n].status === null ? "no answer" : `HTTP ${checks[n].status}`})`).join(", ")} did not answer within ${this.api.config.readinessSeconds ?? 60} s. ${silentHint(op.readiness.silent)}`),
+            : `Started, but ${failing.map((n) => `${n} (${checks[n].url}: ${checks[n].status === null ? "no answer" : `HTTP ${checks[n].status}`})`).join(", ")} is not answering yet after ${this.api.config.readinessSeconds ?? 120} s; a slow start may still answer, so check the URL again before calling it broken. ${op.readiness.oom?.length ? `${op.readiness.oom.join(", ")} ran out of memory: set hardware.ram_gb higher (guide hardware). ` : ""}${silentHint(op.readiness.silent)}`),
     };
   }
   /**
@@ -2459,18 +2517,7 @@ export class DeploymentEngine {
             ),
           }
         : {}),
-      next_action:
-        op.status === "failed"
-          ? "Tell the user which stage/service failed and pass on the message. The text lists the errors found in the log (failure.diagnostics) or its last lines (failure.log_tail), with how much of the log was captured; get_logs with the image or service ID shows more. Do not use browser or other tools to investigate."
-          : terminal.has(op.status)
-            ? undefined
-            : op.status === "needs_key"
-              ? `${this.api.keyHelp("Constructor rejected the access key, or none is set.")} Then call get_deployment with this deployment_id.`
-              : op.status === "needs_upload"
-                ? "Upload files with sync_files, then call get_deployment with files_uploaded=true."
-                : op.status === "running_limit"
-                  ? RUNNING_LIMIT_NEXT
-                  : "Execution continues automatically in the MCP. Keep calling get_deployment with wait_seconds=45 until it is finished, then tell the user the result; do not orchestrate individual steps.",
+      next_action: nextAction(op.status, { final: terminal.has(op.status) }),
     };
     if (cache) {
       op.result = result;

@@ -265,7 +265,8 @@ test("missing key pauses operation, a saved key resumes; repeated request_id doe
     };
     let r = await f.engine.deploy(input);
     assert.equal(r.status, "needs_key");
-    assert.match(r.next_action, /constructor-research-set-key/);
+    assert.match(r.message, /constructor-research-set-key/);
+    assert.match(r.next_action, /key instructions/);
     await saveKeyFile(f.config.keyFile, f.config.baseUrl, KEY);
     r = await finish(f.engine, await f.engine.deploy(input));
     assert.equal(r.status, "started");
@@ -973,7 +974,7 @@ test("readiness reports not_responding when the public URL does not answer in ti
     assert.equal(r.readiness, "not_responding");
     assert.match(
       r.message,
-      /did not answer.*web printed nothing.*127\.0\.0\.1/,
+      /not answering yet.*web printed nothing.*127\.0\.0\.1/,
     );
     assert.equal(r.readiness_checks.web.status, 502);
   } finally {

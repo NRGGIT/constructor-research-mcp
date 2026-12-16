@@ -231,6 +231,7 @@ test("delete_resources is one MCP tool and takes a desk link", async () => {
       CONSTRUCTOR_BASE_URL: f.config.baseUrl,
       CONSTRUCTOR_KEY_FILE: f.config.keyFile,
       CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+      CONSTRUCTOR_STRUCTURED_CONTENT: "1",
     },
     stderr: "pipe",
   });
@@ -241,7 +242,7 @@ test("delete_resources is one MCP tool and takes a desk link", async () => {
     assert.ok(tools.includes("delete_resources"));
     assert.match(
       client.getInstructions() ?? "",
-      /Never read the key file or call Constructor's API yourself/,
+      /Never ask for the key, read the key file or call Constructor's API yourself/,
     );
     const r: any = await client.callTool({
       name: "delete_resources",

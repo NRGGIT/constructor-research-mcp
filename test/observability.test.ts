@@ -157,7 +157,7 @@ test("text: long discovery output is bounded and says where the rest is; missing
   ];
   const text = render({ summary: "1 project.", projects });
   assert.ok(text.length <= MAX_TEXT + 100, String(text.length));
-  assert.match(text, /cut to \d+ characters; structuredContent has the rest/);
+  assert.match(text, /cut to \d+ characters; ask for less/);
   assert.match(text, /status unavailable; image_id unavailable/);
   // Data with no dedicated form is shown, not pointed at.
   assert.match(render({ something: 1 }), /"something": 1/);
@@ -174,6 +174,7 @@ test("text only (stdio): discover an existing app, update it by its IDs, keep th
       CONSTRUCTOR_BASE_URL: f.config.baseUrl,
       CONSTRUCTOR_KEY_FILE: f.config.keyFile,
       CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+      CONSTRUCTOR_STRUCTURED_CONTENT: "1",
       CONSTRUCTOR_READINESS_SECONDS: "0",
       CONSTRUCTOR_UPLOAD_SETTLE_SECONDS: "0",
     },
@@ -379,6 +380,7 @@ test("a compile error fails at once with every error, the build steps and comple
           CONSTRUCTOR_BASE_URL: f.config.baseUrl,
           CONSTRUCTOR_KEY_FILE: f.config.keyFile,
           CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+          CONSTRUCTOR_STRUCTURED_CONTENT: "1",
         },
       },
     ).then(

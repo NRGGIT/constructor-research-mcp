@@ -58,7 +58,7 @@ test("sync uploads exact content, skips excluded files, and is idempotent", asyn
     await writeFile(join(x.src, "app/model.bin"), big);
     const done = await sync(x, { dry_run: false });
     assert.equal(done.status, "synced");
-    assert.equal(done.uploaded.length, 4);
+    assert.equal(done.uploaded_count, 4);
     const fs = x.db.dav;
     assert.equal(fs.get("Dockerfile").toString(), "FROM python:3.12\n");
     assert.equal(fs.get("app/static/blank.txt").length, 0);
@@ -377,7 +377,7 @@ test("a repeat sync trusts files it already verified instead of re-checksumming 
     const before = x.db.davRequests.length;
     const again = await sync(x, { dry_run: false });
     assert.equal(again.status, "synced");
-    assert.equal(again.unchanged_count, first.uploaded.length);
+    assert.equal(again.unchanged_count, first.uploaded_count);
     const after = x.db.davRequests.slice(before);
     assert.deepEqual(
       after.filter((r: any) => r.checksum),

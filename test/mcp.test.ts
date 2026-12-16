@@ -5,7 +5,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { resolve } from "node:path";
 import { platform, KEY, P, D } from "./platform.js";
 
-test("stdio exposes fourteen tools (no sign-in) and executes discovery, validation and image listing without stdout noise", async () => {
+test("stdio exposes fifteen tools (no sign-in) and executes discovery, validation and image listing without stdout noise", async () => {
   const f = await platform();
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -16,6 +16,7 @@ test("stdio exposes fourteen tools (no sign-in) and executes discovery, validati
       CONSTRUCTOR_API_PATH: f.config.apiPath,
       CONSTRUCTOR_KEY_FILE: f.config.keyFile,
       CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+      CONSTRUCTOR_STRUCTURED_CONTENT: "1",
       CONSTRUCTOR_READINESS_SECONDS: "0",
       CONSTRUCTOR_UPLOAD_SETTLE_SECONDS: "0",
     },
@@ -35,6 +36,7 @@ test("stdio exposes fourteen tools (no sign-in) and executes discovery, validati
       "deploy_app",
       "get_deployment",
       "get_logs",
+      "guide",
       "list_files",
       "list_images",
       "move_path",
@@ -56,7 +58,7 @@ test("stdio exposes fourteen tools (no sign-in) and executes discovery, validati
         desk_id: D,
         dockerfile: "/Dockerfile",
         name: "web",
-        ephemeral_build_disk_size_gb: 1,
+        ephemeral_build_disk_size_gb: 0,
       },
     });
     assert.equal(invalid.isError, true);
@@ -110,6 +112,7 @@ test("stdio deployment executes the whole application after the submit response,
       CONSTRUCTOR_BASE_URL: f.config.baseUrl,
       CONSTRUCTOR_KEY_FILE: f.config.keyFile,
       CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+      CONSTRUCTOR_STRUCTURED_CONTENT: "1",
       CONSTRUCTOR_READINESS_SECONDS: "0",
       CONSTRUCTOR_UPLOAD_SETTLE_SECONDS: "0",
     },

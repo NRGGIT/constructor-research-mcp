@@ -24,7 +24,7 @@ test("lint flags names, missing FROM/EXPOSE, port mismatch and localhost", () =>
   assert.match(bad[0], /recognizes only/);
   assert.match(bad[1], /No FROM/);
   assert.match(bad[2], /8080 is not EXPOSEd/);
-  assert.match(bad[3], /0\.0\.0\.0/);
+  assert.match(bad[3], /reference in environment_variables/);
   assert.match(lintDockerfile("Dockerfile", "FROM x\n", [])[0], /No EXPOSE/);
   assert.deepEqual(
     lintDockerfile(
@@ -45,6 +45,7 @@ async function connect(f: any) {
       CONSTRUCTOR_BASE_URL: f.config.baseUrl,
       CONSTRUCTOR_KEY_FILE: f.config.keyFile,
       CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+      CONSTRUCTOR_STRUCTURED_CONTENT: "1",
       CONSTRUCTOR_READINESS_SECONDS: "0",
       CONSTRUCTOR_UPLOAD_SETTLE_SECONDS: "0",
     },

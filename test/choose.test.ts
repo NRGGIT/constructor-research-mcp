@@ -15,6 +15,7 @@ async function connect(f: any) {
       CONSTRUCTOR_BASE_URL: f.config.baseUrl,
       CONSTRUCTOR_KEY_FILE: f.config.keyFile,
       CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+      CONSTRUCTOR_STRUCTURED_CONTENT: "1",
       CONSTRUCTOR_READINESS_SECONDS: "0",
       CONSTRUCTOR_UPLOAD_SETTLE_SECONDS: "0",
     },
@@ -363,7 +364,7 @@ test("no target: the agent is told to name a new project; with project_name the 
     assert.equal(f.db.projectCreates ?? 0, 0);
     assert.match(
       client.getInstructions() ?? "",
-      /When the user named none, do not ask: call deploy_app with project_name/,
+      /If they named none, do not ask: call deploy_app with project_name/,
     );
 
     const r = await deploy({ project_name: "todo", request_id: "todo-first" });

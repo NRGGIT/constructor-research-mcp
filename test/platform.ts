@@ -50,6 +50,8 @@ export async function platform() {
     /** Services the owner may run at once, and how many run in projects the key cannot list. */
     runningLimit: 10,
     otherRunning: 0,
+    /** Stops report "stopping" until the test sets the services stopped. */
+    slowStop: false,
   };
   const invalid = (msg: string) => ({
     detail: {
@@ -442,7 +444,14 @@ export async function platform() {
           { detail: { msg: "Service can not be stopped", error_code: 230002 } },
           421,
         );
-      if (match[2]) sv.status = match[2] === "start" ? "running" : "stopped";
+      if (match[2])
+        sv.status =
+          match[2] === "start"
+            ? "running"
+            : // Like Constructor under load: a stop reports stopping for a while.
+              db.slowStop
+              ? "stopping"
+              : "stopped";
       sv.link = sv.ports.some((p: any) => p.expose_to_internet)
         ? `https://${sv.id}.constructor.pro`
         : null;

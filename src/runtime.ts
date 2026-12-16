@@ -1,9 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
-import {
-  DeploymentEngine,
-  RUNNING_LIMIT_NEXT,
-  terminal,
-} from "./deployment.js";
+import { DeploymentEngine, terminal } from "./deployment.js";
+import { nextAction } from "./guide.js";
 import { ToolError } from "./api.js";
 import { waitCommand } from "./config.js";
 import {
@@ -89,25 +86,43 @@ export class DeploymentRuntime {
         this.engine.get({ ...i, resume: true }),
       );
     }
+    const left = () =>
+      Math.max(0, i.wait_seconds * 1000 - (Date.now() - start));
     let op = await this.engine.store.load(i.deployment_id);
-    // Paused for the user: check again now (a key saved, a place freed under the limit).
+    // Paused for the user: check again now (a key saved, a place freed under the limit), and
+    // while waiting for a place, keep checking (every two polls) until wait_seconds are up.
     if (
       (op?.status === "needs_key" || op?.status === "running_limit") &&
       i.resume &&
       i.files_uploaded === undefined
     ) {
-      await this.pause(i.deployment_id);
-      await this.engine.api.withBudget(15000, () =>
-        this.engine.get({ ...i, resume: true }),
-      );
-      op = await this.engine.store.load(i.deployment_id);
+      for (;;) {
+        await this.pause(i.deployment_id);
+        try {
+          await this.engine.api.withBudget(15000, () =>
+            this.engine.get({ ...i, resume: true }),
+          );
+        } catch (err) {
+          if (!(err instanceof ToolError && err.code === "busy")) throw err;
+        }
+        op = await this.engine.store.load(i.deployment_id);
+        if (
+          op?.status !== "running_limit" ||
+          left() < this.pollMilliseconds * 2 ||
+          this.closed
+        )
+          break;
+        await delay(this.pollMilliseconds * 2);
+      }
     }
     if (!op) throw new ToolError("invalid_input", "Deployment ID not found.");
     if (i.resume && op.status !== "needs_upload" && !terminal.has(op.status))
       this.wake(i.deployment_id);
+    // Observing only: wait for another process to change the status, up to wait_seconds.
     const result = await this.wait(
       i.deployment_id,
-      i.resume ? Math.max(0, i.wait_seconds * 1000 - (Date.now() - start)) : 0,
+      left(),
+      i.resume ? undefined : op.status,
     );
     if (["started", "stopped", "built", "updated"].includes(result.status)) {
       try {
@@ -168,7 +183,7 @@ export class DeploymentRuntime {
         if (terminal.has(result.status) || paused.has(result.status)) return;
         const after = await this.engine.store.load(id);
         if (
-          (result.status === "building" || result.status === "waiting") &&
+          ["building", "waiting", "stopping"].includes(result.status) &&
           (after?.revision ?? 0) === (before.revision ?? 0)
         )
           await delay(this.pollMilliseconds, undefined, { signal });
@@ -246,30 +261,21 @@ export class DeploymentRuntime {
         : paused.has(op.status)
           ? "paused"
           : "background",
-      next_action:
-        op.status === "failed"
-          ? "Tell the user which stage/service failed and pass on the message. The text lists the errors found in the log (failure.diagnostics) or its last lines (failure.log_tail), with how much of the log was captured; get_logs with the image or service ID shows more. Do not investigate using browser or other tools."
-          : op.status === "needs_key"
-            ? `${this.engine.api.keyHelp("Constructor rejected the access key, or none is set.")} Then check this deployment again.`
-            : op.status === "needs_upload"
-              ? "Upload the listed files with sync_files, then call get_deployment with files_uploaded=true."
-              : op.status === "running_limit"
-                ? RUNNING_LIMIT_NEXT
-                : op.status === "confirm_required"
-                  ? "Ask the user once whether the listed volumes may lose their data; if yes, repeat the same update with confirm_volume_wipe=true."
-                  : op.status === "needs_reconciliation"
-                    ? "Inspect the uncertain mutation in Constructor before submitting a new operation."
-                    : terminal.has(op.status)
-                      ? undefined
-                      : `NOT FINISHED: do not answer the user yet. Run now, in the foreground: \`${waitCommand(this.engine.api.config, [op.id])}\`. It returns when the deployment ends and prints the public URL or what failed; do not pipe it (\`| tail\` hides its exit code: 0 finished, 2 failed or needs the user, 3 still running). No shell: call get_deployment with this deployment_id and wait_seconds=45 again, until it is finished.`,
+      next_action: nextAction(op.status, {
+        final: terminal.has(op.status),
+        wait: waitCommand(this.engine.api.config, [op.id]),
+      }),
     };
   }
-  private async wait(id: string, milliseconds: number) {
+  /** Until the deployment finishes or pauses; with `from`, until its status is no longer that. */
+  private async wait(id: string, milliseconds: number, from?: string) {
     const deadline = Date.now() + milliseconds;
     let result = await this.snapshot(id);
     while (
       !terminal.has(result.status) &&
-      !paused.has(result.status) &&
+      (from === undefined
+        ? !paused.has(result.status)
+        : result.status === from) &&
       Date.now() < deadline &&
       !this.closed
     ) {

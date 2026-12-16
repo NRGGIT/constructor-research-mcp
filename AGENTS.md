@@ -40,7 +40,9 @@ All three must pass before a commit; `npm publish` runs them again (`prepublishO
 - **State is shared between processes.** Read and write operations only under
   `store.exclusive`; keep the lock for seconds, not for a whole build.
 - **Tool descriptions and messages are product text.** Agents act on them literally. Keep
-  them short, concrete, and say what to do next.
+  them short, concrete, and say what to do next. Every rule an agent is told lives once, in
+  `src/guide.ts` (core instructions, `guide` topics, `nextAction`); descriptions and results
+  point to a topic instead of repeating it. `test/agent-text.test.ts` holds the length budgets.
 - **Test against the fake, extend the fake.** When Constructor behaves in a new way, teach
   `test/platform.ts` that behaviour first, then fix the code; a regression test should fail
   without the fix.

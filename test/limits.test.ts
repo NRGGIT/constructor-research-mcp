@@ -303,16 +303,13 @@ test("over the running-services limit: the deployment waits before building, lis
       text,
       /Ask Constructor support to raise the limit of 3 running services/,
     );
-    assert.match(
-      text,
-      /Do not stop or delete anything the user did not choose/,
-    );
-    // The waiter says the same and needs the user.
+    assert.match(text, /Stop nothing yourself/);
+    // The waiter says the same and exits 5: waiting for a free place.
     const w = await waitFor(mcp, [r.deployment_id], {
       maxMs: 1000,
       pollMs: 20,
     });
-    assert.equal(w.code, EXIT.attention);
+    assert.equal(w.code, EXIT.slot);
     assert.match(summary(w), /Options to offer the user/);
     // A place is freed elsewhere: the next check continues the deployment.
     f.db.otherRunning = 0;
@@ -358,7 +355,7 @@ test("running services the key can see are listed soonest-to-stop first, with th
     );
     assert.match(
       text,
-      /1\. Stop 1 running service the user no longer needs .*stop_app/,
+      /1\. The user chooses 1 running service they no longer need .*stop_app/,
     );
     assert.match(
       text,

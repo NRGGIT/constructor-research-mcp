@@ -9,7 +9,7 @@ import { saveKeyFile } from "../src/key.js";
 import { buildInput, deployInput } from "../src/schemas.js";
 import { configFromEnv } from "../src/config.js";
 
-test("build storage is omitted by default and overrides enforce 10–1000 GB", () => {
+test("build storage is omitted by default and overrides enforce 1–1000 GB", () => {
   const input = {
     project_id: "abcd1234",
     desk_id: "abcd5678",
@@ -17,13 +17,13 @@ test("build storage is omitted by default and overrides enforce 10–1000 GB", (
     name: "web",
   };
   assert.equal(buildInput.parse(input).ephemeral_build_disk_size_gb, undefined);
-  for (const n of [0, 1, 9, 1001])
+  for (const n of [0, 1.5, 1001])
     assert.equal(
       buildInput.safeParse({ ...input, ephemeral_build_disk_size_gb: n })
         .success,
       false,
     );
-  for (const n of [10, 50, 1000])
+  for (const n of [1, 10, 50, 1000])
     assert.equal(
       buildInput.safeParse({ ...input, ephemeral_build_disk_size_gb: n })
         .success,

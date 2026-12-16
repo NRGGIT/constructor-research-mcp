@@ -1,7 +1,8 @@
-// The text content of every tool result. Some clients (OpenCode) show the agent only this
-// text, never structuredContent, so it must carry what the agent acts on: real IDs, public
-// URLs, statuses, what failed and how to read more. structuredContent stays as it was.
-// Values Constructor did not return read "unavailable"; nothing is guessed.
+// The text of every tool result: the only thing the agent reads. The MCP sends no
+// structuredContent by default (Claude Code and Codex show it to the agent instead of this
+// text, as raw JSON), so the text carries what the agent acts on: real IDs, public URLs,
+// statuses, what failed and how to read more. Values Constructor did not return read
+// "unavailable"; nothing is guessed.
 import { clock, duration } from "./diagnose.js";
 
 /** Longest text for one result; lists beyond it are cut with a count. */
@@ -17,7 +18,7 @@ function finish(lines: (string | false | undefined | null)[]) {
   if (out.length <= MAX_TEXT) return out;
   const cut = out.slice(0, MAX_TEXT);
   const end = cut.lastIndexOf("\n");
-  return `${end > 0 ? cut.slice(0, end) : cut}\n… cut to ${MAX_TEXT} characters; structuredContent has the rest.`;
+  return `${end > 0 ? cut.slice(0, end) : cut}\n… cut to ${MAX_TEXT} characters; ask for less (one project or application) to see the rest.`;
 }
 
 /** Up to `max` items of a list, then a line saying how many more there are. */
@@ -25,7 +26,7 @@ function some<T>(items: T[], max: number, line: (x: T) => string[]) {
   const out = items.slice(0, max).flatMap(line);
   if (items.length > max)
     out.push(
-      `  … and ${items.length - max} more; structuredContent has all of them.`,
+      `  … and ${items.length - max} more; ask for one project or application to see them.`,
     );
   return out;
 }
@@ -304,6 +305,6 @@ export function render(result: any): string {
       `${result.status}${result.message ? `: ${result.message}` : ""}`,
       result.next_action ? `Next: ${result.next_action}` : undefined,
     ]);
-  // Anything else: the data itself, bounded, rather than a pointer to structuredContent.
+  // Anything else: the data itself, bounded.
   return finish([JSON.stringify(result, null, 1)]);
 }

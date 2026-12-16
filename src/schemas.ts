@@ -1,5 +1,9 @@
 import { z } from "zod";
 export const id = z.string().regex(/^[a-zA-Z0-9_-]{4,128}$/);
+/** A deployment ID (a UUID); a short pattern keeps the tool schemas small. */
+const deploymentId = z
+  .string()
+  .regex(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
 const name = z.string().min(1).max(128);
 const serviceName = z
   .string()
@@ -23,17 +27,15 @@ export const DEFAULT_DURATION = "6h";
 export const runDuration = z
   .enum(RUN_DURATIONS)
   .describe(
-    "How long the service runs after each start; then Constructor stops it (start_app starts it again). New services get 6h when this is left out; existing services keep theirs. A trial owner can choose only 2h, 6h or 12h; other owners also 24h, 3d or unlimited. Set it when the user said how long the app should stay up; otherwise leave it out and tell the user when the app stops and which longer run times their plan allows.",
+    "How long the service runs after each start before it stops (default 6h for new services). Trial owners: 2h, 6h or 12h. See guide run_time.",
   );
 const storage = z
   .number()
   .int()
-  .min(10)
+  .min(1)
   .max(1000)
   .optional()
-  .describe(
-    "Omit to use the API default (50 GB). Overrides must be 10–1000 GB.",
-  );
+  .describe("Build disk in GB, 1–1000; omit for the default (50).");
 const dockerfile = z
   .string()
   .min(1)
@@ -67,7 +69,7 @@ const build = z
     local_path: localPath
       .optional()
       .describe(
-        "Local folder with the source and Dockerfile. The MCP uploads it to the disk first (new files without asking; replacing files needs confirm=true), then builds. Files matched by the folder's .dockerignore are not uploaded. A large folder may take several calls: on in_progress repeat the same deploy/update call.",
+        "Local folder with the source and Dockerfile; uploaded to the disk first, then built. See guide files.",
       ),
     remote_path: remotePath
       .optional()
@@ -91,7 +93,7 @@ const wait = z
   .max(20)
   .default(20)
   .describe(
-    "Wait up to this many seconds for completion; execution continues in the MCP after the response.",
+    "Seconds to wait before returning; the work continues in the background.",
   );
 /** get_deployment only: longer, so fewer calls; stays under the 60 s tool timeout of Codex. */
 const longWait = z
@@ -99,17 +101,13 @@ const longWait = z
   .min(0)
   .max(50)
   .default(45)
-  .describe(
-    "Wait up to this many seconds (max 50) for the deployment to finish; it continues in the MCP after the response.",
-  );
+  .describe("Seconds to wait for the deployment to finish or change status.");
 const requestId = z
   .string()
   .min(1)
   .max(128)
   .optional()
-  .describe(
-    "Optional retry key. Omit it: the MCP generates deployment IDs automatically.",
-  );
+  .describe("Optional retry key; omit it.");
 export const buildInput = z.strictObject({
   project_id: id,
   desk_id: id,
@@ -144,10 +142,10 @@ const volume = z
     id: id.optional(),
     name,
     mount_point: z.string().startsWith("/"),
-    size_gb: z.number().int().min(10).max(2000),
+    size_gb: z.number().int().min(1).max(2000),
   })
   .describe(
-    "Persistent disk for this service only (see the volume rules). Changing name, mount_point or size_gb wipes it. On update, omit volumes to keep them; a supplied list replaces the current one.",
+    "Persistent disk of this service, 1–2000 GB. Changing it wipes its data. See guide volumes.",
   );
 const reference = z
   .strictObject({
@@ -157,12 +155,10 @@ const reference = z
     scheme: z
       .enum(["http", "https"])
       .optional()
-      .describe(
-        "Internal only: prefix added to the address. Omit it to get a bare host:port (for gRPC, databases, Temporal and similar); set http for an HTTP URL.",
-      ),
+      .describe("Internal only: http adds http:// to host:port."),
   })
   .describe(
-    "Resolved by the MCP into the other service's address. internal: <host>:<port> inside the app (port required), e.g. svc-api.app-1234abcd.svc.cluster.local:7233, or http://... when scheme is set. public: the service's https URL.",
+    "Address of another service of this app, filled in by the MCP. internal: host:port (port required). public: its https URL.",
   )
   .refine(
     (r) => r.exposure === "public" || r.port !== undefined,
@@ -188,7 +184,7 @@ export const serviceInput = z
       )
       .optional()
       .describe(
-        "A public registry image reference (jgraph/drawio:24.7.17, ghcr.io/org/app:1.2) or the name of an image already in the project; the alternative to build and image_id. If the project has it, it is used as is. Otherwise the MCP adds it to the project as an external image: no desk and no build, it runs unchanged. Constructor checks it at once (public, linux/amd64, tag exists) and a refusal comes back as image_refused with the reason; then tell the user. Prefer a fixed tag over latest. To add files or change it, use build with your own Dockerfile. The service's ports must match the port the image listens on.",
+        "Registry image (repo:tag) or the name of an image in the project; runs unchanged, no build. See guide images.",
       ),
     build: build.optional(),
     hardware: z
@@ -199,7 +195,7 @@ export const serviceInput = z
       })
       .optional()
       .describe(
-        "Omit this: the default hardware is used, and existing services keep theirs. Set it only when the app clearly cannot run on the default (needs a GPU, or loads large models/datasets into memory). Values are minimums; the smallest available option that meets them is chosen. get_deployment with desk_url lists hardware_options.",
+        "Minimums; leave out for the default. Set for tests, compilers, a database in the same container, models in memory or a GPU. See guide hardware.",
       ),
     ports: ports.optional(),
     volumes: z.array(volume).max(3).optional(),
@@ -207,7 +203,7 @@ export const serviceInput = z
       .record(z.string().min(1), z.union([z.string(), reference]))
       .optional()
       .describe(
-        "Plain strings, or {service, port[, scheme]} to point at another service of the same app; never localhost.",
+        "Strings, or a reference to another service of this app; never localhost.",
       ),
     depends_on: z.array(serviceName).optional(),
     run_duration: runDuration.optional(),
@@ -220,19 +216,15 @@ export const deskUrl = z
   .string()
   .max(2048)
   .describe(
-    "Link to the Constructor desk the user copied from the browser, e.g. https://constructor.app/research/projects/<project>/desks/<desk>/viewer/file. Supplies project_id and desk_id. With project_id alone the MCP uses the project's only desk; when the project has several, it asks for this link or desk_id.",
+    "Desk link the user copied from the browser (…/projects/<project>/desks/<desk>); sets project_id and desk_id.",
   );
 const deploymentShape = {
   project_id: id.optional(),
-  desk_url: deskUrl
-    .optional()
-    .describe(
-      "Desk link from the user: sets project_id and the desk for builds without desk_id.",
-    ),
+  desk_url: deskUrl.optional(),
   project_name: name
     .optional()
     .describe(
-      "Only when the user named no project or desk: a short name (one to three words, from the app) for a NEW project. The MCP creates it, switches deployment on and deploys there; tell the user. Ignored when a project or desk is given.",
+      "Only when the user named no project or desk: one to three words from the app. The MCP creates a new project; tell the user.",
     ),
   application_name: name.optional(),
   services: z.array(serviceInput).min(1).optional(),
@@ -241,22 +233,22 @@ const deploymentShape = {
     .boolean()
     .default(false)
     .describe(
-      "Set after the user approved replacing existing disk files listed by a previous confirm_required response.",
+      "Set after the user approved the files listed by confirm_required.",
     ),
   confirm_volume_wipe: z
     .boolean()
     .default(false)
     .describe(
-      "Set only after the user approved losing the data in the volumes listed by a previous confirm_required response.",
+      "Set only after the user approved losing the volume data listed by confirm_required.",
     ),
   run_duration: runDuration
     .optional()
     .describe(
-      "Run time for every service of this request without its own run_duration (see services[].run_duration). In update_app without services: sets the run time of the whole application with no rebuild and no restart; running services keep running and their stop time is counted from their last start.",
+      "Run time for every service without its own. In update_app without services: changes only the run time of the whole application.",
     ),
   request_id: requestId,
   wait_seconds: wait,
-  deployment_id: z.string().uuid().optional(),
+  deployment_id: deploymentId.optional(),
 };
 export const deployInput = z
   .strictObject(deploymentShape)
@@ -273,28 +265,39 @@ export const updateInput = z
     "update_app needs application_id and services, or application_id and run_duration to change only the run time (or deployment_id to resume). Get the IDs with get_deployment: with no arguments it lists every application with its project_id, application_id and service IDs. Pass project_id or desk_url too; without them the MCP looks the project up from application_id.",
   );
 export const lifecycleInput = z.strictObject({
-  project_id: id,
-  application_id: id,
+  project_id: id.optional(),
+  application_id: id.optional(),
+  deployment_id: deploymentId
+    .optional()
+    .describe(
+      "Instead of application_id: the services this deployment started.",
+    ),
   service_names: z.array(serviceName).min(1).optional(),
   run_duration: runDuration
     .optional()
-    .describe(
-      "start_app only: set this run time on the services, then start them. A service already running keeps running; its stop time is counted from its last start with the new run time. Trial owners: 2h, 6h or 12h.",
-    ),
+    .describe("start_app only: set this run time, then start."),
   wait_seconds: wait,
+});
+/** start_app and stop_app as agents call them: a desk link may name the project. */
+export const lifecycleTool = lifecycleInput.extend({
+  desk_url: deskUrl.optional(),
 });
 export const getInput = z
   .strictObject({
-    deployment_id: z.string().uuid().optional(),
+    deployment_id: deploymentId.optional(),
     project_id: id.optional(),
-    desk_url: deskUrl
-      .optional()
-      .describe(
-        "Desk link from the user; selects its project for the project view.",
-      ),
+    desk_url: deskUrl.optional(),
     application_id: id.optional(),
-    files_uploaded: z.boolean().optional(),
-    resume: z.boolean().default(true),
+    files_uploaded: z
+      .boolean()
+      .optional()
+      .describe("true after uploading what needs_upload asked for."),
+    resume: z
+      .boolean()
+      .default(true)
+      .describe(
+        "false: only observe a deployment another process runs. See guide waiting.",
+      ),
     wait_seconds: longWait,
   })
   .refine(
@@ -309,15 +312,9 @@ export const logsInput = z
   .strictObject({
     image_id: id
       .optional()
-      .describe(
-        "Image (build) ID: failure.image_id, or an image from get_deployment/list_images.",
-      ),
-    service_id: id
-      .optional()
-      .describe("Service ID from get_deployment (services[].id)."),
-    deployment_id: z
-      .string()
-      .uuid()
+      .describe("Image (build) ID, e.g. failure.image_id."),
+    service_id: id.optional().describe("Service ID (services[].id)."),
+    deployment_id: deploymentId
       .optional()
       .describe("All builds and services this deployment started."),
     lines: z
@@ -326,9 +323,7 @@ export const logsInput = z
       .min(10)
       .max(500)
       .default(20)
-      .describe(
-        "How many of the last log lines to return (up to 500; the MCP keeps 2000 per log).",
-      ),
+      .describe("How many of the last lines to return."),
   })
   .refine(
     (x) =>

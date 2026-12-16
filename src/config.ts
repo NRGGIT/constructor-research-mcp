@@ -30,6 +30,11 @@ export interface Config {
   readinessSeconds?: number;
   /** Pause between uploading to a disk and building from it; 0 disables. */
   uploadSettleSeconds?: number;
+  /**
+   * Also send each result as structuredContent (CONSTRUCTOR_STRUCTURED_CONTENT=1), for programs
+   * that read it. Off by default: agents' clients show it instead of the text, as raw JSON.
+   */
+  structuredContent?: boolean;
 }
 /** Where the MCP works unless CONSTRUCTOR_BASE_URL or the saved key names another Constructor. */
 export const DEFAULT_BASE_URL = "https://constructor.app";
@@ -96,8 +101,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config {
     ),
     readinessSeconds: Math.max(
       0,
-      Math.min(300, Number(env.CONSTRUCTOR_READINESS_SECONDS ?? 60) || 0),
+      Math.min(300, Number(env.CONSTRUCTOR_READINESS_SECONDS ?? 120) || 0),
     ),
+    structuredContent: env.CONSTRUCTOR_STRUCTURED_CONTENT === "1",
   };
 }
 

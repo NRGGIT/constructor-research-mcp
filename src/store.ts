@@ -47,6 +47,8 @@ export interface Operation {
     checks: Record<string, { url: string; status: number | null; ok: boolean }>;
     /** Services that printed nothing since they started, once the window ran out. */
     silent?: string[];
+    /** Services whose log shows they ran out of memory, once the window ran out. */
+    oom?: string[];
   };
   /** The project owner's plan, from the project's owner.status: trial, or paid (normal). */
   plan?: "trial" | "paid";

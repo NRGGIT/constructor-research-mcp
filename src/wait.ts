@@ -13,7 +13,7 @@ import { mkdir } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { CHANNEL, configFromEnv } from "./config.js";
-import { PlatformApi } from "./api.js";
+import { PlatformApi, ToolError } from "./api.js";
 import { StateStore } from "./store.js";
 import { DeploymentEngine, terminal } from "./deployment.js";
 import { DeploymentRuntime, paused } from "./runtime.js";
@@ -29,7 +29,11 @@ export const EXIT = {
   attention: 2,
   running: 3,
   nothing: 4,
+  /** Waiting for a free place under the owner's running-services limit. */
+  slot: 5,
 } as const;
+/** The default time limit: under the 10-minute limit of a foreground shell command (Claude Code, Codex). */
+export const DEFAULT_MINUTES = 9;
 const final = (status: string) => terminal.has(status) || paused.has(status);
 
 export interface WaitOptions {
@@ -37,6 +41,10 @@ export interface WaitOptions {
   /** A deployment nobody advanced for this long is continued here; Infinity only watches. */
   staleMs?: number;
   pollMs?: number;
+  /** Called about once a minute with the deployments still in progress. */
+  progress?: (
+    running: { id: string; status: string; seconds: number }[],
+  ) => void;
 }
 export interface WaitResult {
   results: any[];
@@ -64,47 +72,107 @@ export async function active(store: StateStore) {
   return ids;
 }
 
+/** Another process holds the state lock for a moment: try again on the next poll. */
+const busy = (err: unknown) => err instanceof ToolError && err.code === "busy";
+
 export async function waitFor(
   runtime: DeploymentRuntime,
   ids: string[],
-  { maxMs, staleMs = 60000, pollMs = 5000 }: WaitOptions,
+  { maxMs, staleMs = 60000, pollMs = 5000, progress }: WaitOptions,
 ): Promise<WaitResult> {
   const store = runtime.engine.store;
-  const deadline = Date.now() + maxMs;
+  const begun = Date.now();
+  const deadline = begun + maxMs;
+  let reported = begun;
   const pending = new Set(ids);
+  const status = new Map<string, string>();
   const results: any[] = [];
   for (;;) {
     for (const id of [...pending]) {
-      const op = await store.load(id);
-      if (!op) {
-        results.push({
-          deployment_id: id,
-          status: "not_found",
-          message: "No such deployment in the local state.",
-        });
-        pending.delete(id);
-      } else if (final(op.status)) {
-        results.push(await runtime.get({ deployment_id: id }));
-        pending.delete(id);
-      } else if (
-        Date.now() -
-          Math.max(Date.parse(op.updated_at), await store.lastBeat(id)) >
-        staleMs
-      )
-        await runtime.get({ deployment_id: id, resume: true, wait_seconds: 0 });
+      try {
+        const op = await store.load(id);
+        if (!op) {
+          results.push({
+            deployment_id: id,
+            status: "not_found",
+            message: "No such deployment in the local state.",
+          });
+          pending.delete(id);
+          continue;
+        }
+        status.set(id, op.status);
+        if (final(op.status)) {
+          // Finished or paused: its result now, without waiting for a place to free.
+          results.push(
+            await runtime.get({ deployment_id: id, wait_seconds: 0 }),
+          );
+          pending.delete(id);
+        } else if (
+          Date.now() -
+            Math.max(Date.parse(op.updated_at), await store.lastBeat(id)) >
+          staleMs
+        )
+          await runtime.get({
+            deployment_id: id,
+            resume: true,
+            wait_seconds: 0,
+          });
+      } catch (err) {
+        if (!busy(err)) throw err;
+      }
     }
     if (!pending.size || Date.now() >= deadline) break;
+    if (progress && Date.now() - reported >= 60000) {
+      reported = Date.now();
+      progress(
+        [...pending].map((id) => ({
+          id,
+          status: status.get(id) ?? "unknown",
+          seconds: Math.round((Date.now() - begun) / 1000),
+        })),
+      );
+    }
     await delay(Math.min(pollMs, Math.max(0, deadline - Date.now())));
   }
   const running = [...pending];
+  const notOk = results.filter((r) => !ok.has(r.status));
   return {
     results,
     running,
-    code: results.some((r) => !ok.has(r.status))
+    code: notOk.some((r) => r.status !== "running_limit")
       ? EXIT.attention
-      : running.length
-        ? EXIT.running
-        : EXIT.done,
+      : notOk.length
+        ? EXIT.slot
+        : running.length
+          ? EXIT.running
+          : EXIT.done,
+  };
+}
+
+/** One JSON object for --json: what an agent or a script acts on, per deployment. */
+export function json({ results, running, code }: WaitResult) {
+  return {
+    code,
+    finished: results.map((r) => ({
+      deployment_id: r.deployment_id,
+      status: r.status,
+      public_urls: (r.services ?? [])
+        .filter((s: any) => s.public_url)
+        .map((s: any) => ({ service: s.name, url: s.public_url })),
+      ...(r.failure
+        ? {
+            failure: {
+              stage: r.failure.stage,
+              service: r.failure.service,
+              cause: r.failure.cause,
+              errors: r.failure.diagnostics ?? r.failure.log_tail,
+            },
+          }
+        : {}),
+      message: r.message,
+      next_action: r.next_action,
+    })),
+    running,
   };
 }
 
@@ -116,7 +184,7 @@ export function summary({ results, running }: WaitResult) {
   const lines = results.map((r) => deployment(r) + "\n");
   for (const id of running)
     lines.push(
-      `Deployment ${id}: still in progress. Run the wait command again to keep waiting.`,
+      `Deployment ${id}: still in progress (exit 3). Run the same wait command again to keep waiting.`,
     );
   return lines.join("\n");
 }
@@ -206,12 +274,15 @@ export async function installHook(client: keyof typeof HOOKS, file?: string) {
   return { path, added: true, next: h.next };
 }
 
-const USAGE = `Usage: constructor-research-wait [deployment_id ...] [--max-minutes N] [--hook claude-code|codex|opencode]
+const USAGE = `Usage: constructor-research-wait [deployment_id ...] [--max-minutes N] [--json] [--hook claude-code|codex|opencode]
        constructor-research-wait --install codex|claude-code
 
-Waits until the deployments finish (all in-progress ones when no ID is given) and prints one line each.
-Exit codes: 0 finished, 2 needs the user (failed, key, upload, confirmation), 3 still running at the
-time limit, 4 nothing to wait for, 1 usage error.
+Waits until the deployments finish (all in-progress ones when no ID is given), at most ${DEFAULT_MINUTES} minutes
+unless --max-minutes says otherwise, and prints the result of each. A progress line goes to stderr
+about once a minute. --json prints one JSON object instead of text.
+Exit codes: 0 finished, 2 failed or needs the user (key, upload, confirmation), 3 still running at the
+time limit (run it again), 5 waiting for a free place under the running limit, 4 nothing to wait for,
+1 usage error.
 
 --hook claude-code  PostToolUse hook with asyncRewake: waits for the deployment in the tool result and
                     wakes Claude with the outcome (exit 2). opencode: the same, for the plugin.
@@ -222,6 +293,7 @@ async function main(argv: string[]) {
   const ids: string[] = [];
   let hook: string | undefined;
   let minutes: number | undefined;
+  let asJson = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--install") {
@@ -243,6 +315,7 @@ async function main(argv: string[]) {
     }
     if (a === "--hook") hook = argv[++i];
     else if (a === "--max-minutes") minutes = Number(argv[++i]);
+    else if (a === "--json") asJson = true;
     else if (a === "-h" || a === "--help") {
       console.log(USAGE);
       return EXIT.done;
@@ -290,11 +363,23 @@ async function main(argv: string[]) {
       if (!hook) console.log("No deployment is in progress.");
       return hook ? EXIT.done : EXIT.nothing;
     }
-    // Codex stops a hook after its timeout (600 s by default); stay under it.
-    const maxMs = (minutes ?? (hook === "codex" ? 9 : 60)) * 60000;
+    // A foreground shell command and a Codex hook both stop after 10 minutes; stay under it.
+    // Claude Code's hook runs in the background and wakes the agent, so it may wait longer.
+    const maxMs = (minutes ?? (toolHook ? 60 : DEFAULT_MINUTES)) * 60000;
     const result = await waitFor(runtime, ids, {
       maxMs,
       staleMs: named ? undefined : Infinity,
+      progress: hook
+        ? undefined
+        : (running) =>
+            console.error(
+              running
+                .map(
+                  (r) =>
+                    `${Math.floor(r.seconds / 60)} min: deployment ${r.id} ${r.status}`,
+                )
+                .join("\n"),
+            ),
     });
     const text = summary(result);
     if (toolHook) {
@@ -305,7 +390,7 @@ async function main(argv: string[]) {
       console.log(JSON.stringify({ decision: "block", reason: text }));
       return EXIT.done;
     }
-    console.log(text);
+    console.log(asJson ? JSON.stringify(json(result)) : text);
     return result.code;
   } finally {
     await runtime.close();

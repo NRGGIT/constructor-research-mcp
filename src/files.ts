@@ -698,7 +698,7 @@ export class FileManager {
           : status === "partial"
             ? `Uploaded ${uploaded.length}; ${failed.length} failed and ${conflicts.length} conflicts need the user's decision.`
             : `Uploaded ${uploaded.length} files; ${unchanged} were already up to date.`,
-      uploaded: cap(uploaded),
+      uploaded_count: uploaded.length,
       failed: cap(failed),
       conflicts: cap(conflicts),
       skipped: cap(skipped),
@@ -932,15 +932,49 @@ export function lintDockerfile(path: string, text: string, ports: number[]) {
         out.push(
           `Service port ${p} is not EXPOSEd (Dockerfile exposes ${exposed.join(", ")}).`,
         );
+  // Listening on loopback only: nothing outside the container reaches the app.
+  const LISTEN =
+    /(?:^|[\s"'[,])(--host|--bind|--listen|-b|HOST|BIND|LISTEN_ADDR(?:ESS)?)(?:=|\s+|"\s*,\s*")["']?(localhost|127\.0\.0\.1)\b/i;
   if (
     lines.some(
-      (l) =>
-        ["ENV", "ARG", "CMD", "ENTRYPOINT"].includes(cmd(l)) &&
-        /\b(localhost|127\.0\.0\.1)\b/.test(l),
+      (l) => ["ENV", "CMD", "ENTRYPOINT"].includes(cmd(l)) && LISTEN.test(l),
     )
   )
     out.push(
-      "Uses localhost/127.0.0.1: the app must listen on 0.0.0.0, and other services must be reached through their internal links, not localhost.",
+      "The app listens on localhost/127.0.0.1, which nothing outside the container reaches: listen on 0.0.0.0.",
+    );
+  // A URL to localhost in ENV is a compose habit for another service; RUN and CMD use it for
+  // processes inside the same container (a test database), which is fine.
+  else if (
+    lines.some(
+      (l) =>
+        cmd(l) === "ENV" &&
+        /:\/\/(localhost|127\.0\.0\.1)\b|\b(localhost|127\.0\.0\.1):\d+/.test(
+          l,
+        ),
+    )
+  )
+    out.push(
+      "ENV points at localhost: if that is another service of this app, use a reference in environment_variables instead. A process inside the same container may use localhost.",
+    );
+  // Short names like axllent/mailpit resolve only through the builder's alias list.
+  const short = lines
+    .filter((l) => cmd(l) === "FROM")
+    .map(
+      (l) => l.split(/\s+/).find((w, n) => n > 0 && !w.startsWith("--")) ?? "",
+    )
+    .filter((ref) => {
+      const parts = ref.split("/");
+      return (
+        parts.length === 2 &&
+        !/[.:]/.test(parts[0]) &&
+        parts[0] !== "localhost" &&
+        !ref.includes("$")
+      );
+    });
+  for (const ref of [...new Set(short)])
+    out.push(
+      `FROM ${ref} has no registry; the builder may not resolve short names. Write FROM docker.io/${ref}.`,
     );
   // Compose-style service hosts ("cerbos:3592") resolve only inside docker-compose.
   const hosts = lines

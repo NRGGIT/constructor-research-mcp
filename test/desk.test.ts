@@ -97,6 +97,7 @@ test("inside a desk, tools default to it, never use WebDAV for it, and read Dock
       PATH: process.env.PATH!,
       ...ACCESS(f),
       CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+      CONSTRUCTOR_STRUCTURED_CONTENT: "1",
       CONSTRUCTOR_READINESS_SECONDS: "0",
       CONSTRUCTOR_UPLOAD_SETTLE_SECONDS: "0",
       ROLOS_PROJECT_ID: P,
@@ -282,6 +283,7 @@ test("inside a desk whose server differs from the key's Constructor, the MCP wor
     ROLOS_API_SERVER: f.config.baseUrl,
     CONSTRUCTOR_KEY_FILE: keyFile,
     CONSTRUCTOR_STATE_DIR: f.config.stateDir,
+    CONSTRUCTOR_STRUCTURED_CONTENT: "1",
   };
   const api = new PlatformApi(configFromEnv(env));
   await api.refresh();

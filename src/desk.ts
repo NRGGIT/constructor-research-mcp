@@ -83,8 +83,3 @@ export function localPath(desk: LocalDesk, disk: string) {
     throw new Error("Disk paths must not contain . or ..");
   return join(desk.root, ...parts);
 }
-
-/** What the agent is told about working inside the desk. */
-export function deskInstructions(desk: LocalDesk) {
-  return `This MCP runs inside Constructor desk ${desk.deskId} of project ${desk.projectId} (VS Code in Constructor Research). That desk's disk is the local folder ${desk.root}: create and change its files there directly with your own file and shell tools, and do not use sync_files, list_files, create_folder, move_path or delete_path for this desk. build_image, deploy_app, update_app, start_app, stop_app and list_images use this desk and project by default, so no desk link is needed; pass desk_url only when the user names another desk. When the Dockerfile and sources are ready, call deploy_app (or build_image) with build.dockerfile as the path inside ${desk.root} (for example /backend/Dockerfile), or build.local_path set to a folder inside ${desk.root}; nothing is uploaded.`;
-}

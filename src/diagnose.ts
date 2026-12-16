@@ -40,6 +40,7 @@ const START = [
   /\b(failed to solve|did not complete successfully|returned a non-zero code|exit code: [1-9]\d*|exit status [1-9]\d*|executor failed running)/i,
   /^Error: /,
   /^(COPY|ADD) failed|failed to compute cache key|no such file or directory/i,
+  /\b(Killed|OOMKilled|out of memory|Cannot allocate memory)\b|exit code:? 137\b/i,
 ];
 /** Lines that continue a block: compiler context, code frames and notes. */
 const CONTINUE = /^(\s+|-->|\s*\||\s*= (note|help)|\s*\^|\s*at\s|\d+ \|)/;
@@ -96,6 +97,11 @@ export function diagnostics(
   let kept = all;
   if (all.length > blocks)
     kept = [...all.slice(0, blocks - 2), ...all.slice(-2)];
+  // The builder's own "Error: ..." line names the failed step or the cause: it comes first.
+  kept = [
+    ...kept.filter((b) => /^Error: /.test(b[0])),
+    ...kept.filter((b) => !/^Error: /.test(b[0])),
+  ];
   const out: string[] = [];
   let size = 0;
   let used = 0;
@@ -115,9 +121,17 @@ export function diagnostics(
  *   the same way, so the MCP does not rebuild on its own.
  * - transient: pulling, network or builder trouble, or files that had not reached the
  *   builder yet. One automatic rebuild may help.
+ * - memory: the build ran out of memory (Killed, exit 137). The same build fails the same way.
+ * - image_name: the builder could not resolve a short base image name (FROM user/image). The
+ *   registries.conf it mentions made this look like a pull problem; a rebuild cannot help.
  * - unknown: no log, or nothing in it the MCP recognises.
  */
-export type FailureKind = "compile" | "transient" | "unknown";
+export type FailureKind =
+  "compile" | "transient" | "memory" | "image_name" | "unknown";
+const MEMORY =
+  /\b(OOMKilled|out of memory|Cannot allocate memory|heap out of memory)\b|exit (code|status):? 137\b|signal: killed|^Killed$/i;
+const SHORT_NAME =
+  /short-name .* did not resolve|unqualified-search registries|did not resolve to an alias/i;
 const TRANSIENT = [
   /spurious network error|failed to (download|fetch)|could ?n[o']t resolve host|ETIMEDOUT|ECONNRESET|EAI_AGAIN/i,
   /i\/o timeout|connection (reset|refused)|TLS handshake timeout|context deadline exceeded|temporary failure in name resolution|no such host/i,
@@ -140,11 +154,26 @@ export function classify(lines: string[]): {
   if (!lines.length)
     return {
       kind: "unknown",
-      reason: "no build log was captured, so the cause is unknown",
+      reason:
+        "no build log was captured; that usually means builder trouble, not the sources",
     };
   const plain = lines.map(text);
   const hit = (patterns: RegExp[]) =>
     plain.find((l) => patterns.some((r) => r.test(l)));
+  const name = hit([SHORT_NAME]);
+  if (name) {
+    const image = /short-name "([^"]+)"/.exec(name)?.[1];
+    return {
+      kind: "image_name",
+      reason: `the builder could not resolve the short image name${image ? ` ${image}` : ""}; write it with its registry, e.g. FROM docker.io/${image ?? "<user>/<image>"}`,
+    };
+  }
+  const memory = hit([MEMORY]);
+  if (memory)
+    return {
+      kind: "memory",
+      reason: `the build ran out of memory (${memory.trim().slice(0, 120)}); build with less parallelism (cargo build -j 2, NODE_OPTIONS=--max-old-space-size=2048)`,
+    };
   const compile = hit(COMPILE);
   if (compile)
     return {
@@ -231,4 +260,12 @@ export function clock(iso: string) {
   return isNaN(+d)
     ? iso
     : `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+/** What to tell the agent when a service log shows the service ran out of memory. */
+export function outOfMemory(lines: string[]) {
+  const hit = lines.map(text).find((l) => MEMORY.test(l));
+  return hit
+    ? `The log shows it ran out of memory (${hit.trim().slice(0, 120)}): set hardware.ram_gb higher. See guide hardware.`
+    : undefined;
 }
